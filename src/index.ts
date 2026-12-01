@@ -29,6 +29,14 @@ import { createRotateSessionHandler } from "./services/rotate-route";
 import { rotationCoordinator } from "./services/rotation-coordinator";
 import { createFlushHandler } from "./services/flush-route";
 import { createDeletedFileWebhookHandler } from "./services/deleted-file-webhook";
+import {
+  createShareIntentCreateHandler,
+  createShareIntentPatchHandler,
+  createShareIntentListHandler,
+} from "./services/share-intent-routes";
+import { shareIntentStore } from "./services/share-intent-store";
+import { agenda } from "./cron/agenda";
+import shareIntentReceiptsJob from "./cron/jobs/shareIntentReceiptsJob";
 import { markDraining } from "./services/lifecycle";
 import { createLightNode } from "@waku/sdk";
 import protobuf from "protobufjs";
@@ -166,6 +174,21 @@ class CollaborationServer {
         },
       })
     );
+    // Share intents (TEC-3404 P1): the owner's device hands sharing changes to
+    // the server, the executor tab reports their state, every session is pushed.
+    const shareIntentDeps = { authService, sessionManager, shareIntentStore };
+    this.app.post(
+      "/documents/:documentId/intents",
+      createShareIntentCreateHandler(shareIntentDeps, this.io)
+    );
+    this.app.patch(
+      "/documents/:documentId/intents/:intentId",
+      createShareIntentPatchHandler(shareIntentDeps, this.io)
+    );
+    this.app.post(
+      "/documents/:documentId/intents/list",
+      createShareIntentListHandler(shareIntentDeps)
+    );
     this.app.post("/flush", createFlushHandler({ authService, mongodbStore }));
     this.app.post("/list-my-documents", createListMyDocumentsHandler({ authService, mongodbStore }));
     this.app.delete(
@@ -234,6 +257,12 @@ class CollaborationServer {
 
       this.setupRoutes();
 
+      // Receipt sweep for share intents whose executor tab went away after the
+      // send. Lives here, not in the reconcile worker, because a settled intent
+      // is pushed to the document's socket rooms.
+      await agenda.start();
+      await shareIntentReceiptsJob.setupJob({ io: this.io, sessionManager });
+
       // Orphan GC sweep
       this.orphanGcInterval = setInterval(
         () => mongodbStore.collectOrphans(ORPHAN_GRACE_MS).catch((e) => logger.error({ err: e }, "orphan-GC error")),
@@ -264,6 +293,7 @@ class CollaborationServer {
     if (this.orphanGcInterval) {
       clearInterval(this.orphanGcInterval);
     }
+    agenda.stop().catch((e) => logger.error({ err: e }, "agenda stop error"));
 
     if (this.io) {
       this.io.close(() => {

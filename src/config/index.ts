@@ -57,4 +57,10 @@ export const config: ServerConfig = {
   wireFormat: {
     target: process.env.WIRE_FORMAT_TARGET === "xchacha" ? "xchacha" : "ecies",
   },
+  bundlerRpcUrl: process.env.BUNDLER_RPC_URL || undefined,
+  shareIntents: {
+    receiptInterval: process.env.SHARE_INTENT_RECEIPT_INTERVAL || "20 seconds",
+    receiptMinAgeMs: parseInt(process.env.SHARE_INTENT_RECEIPT_MIN_AGE_MS || "60000"),
+    batchSize: parseInt(process.env.SHARE_INTENT_RECEIPT_BATCH || "100"),
+  },
 };

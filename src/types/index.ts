@@ -352,6 +352,30 @@ export interface ServerToClientEvents {
   "/session/epoch_available": (data: EpochAvailablePayload) => void;
   "/session/cutover": (data: CutoverPayload) => void;
   "/document/wire_format": (data: WireFormatPayload) => void;
+  "/document/intent_update": (data: ShareIntentUpdatePayload) => void;
+}
+
+// A share intent changed (created, state moved, settled by the receipt sweep).
+// Pushed to every non-terminated session of the document (TEC-3404 P1).
+export interface ShareIntentUpdatePayload {
+  roomId: string;
+  intent: ShareIntentRecord;
+}
+
+// Wire shape of a share intent, as the routes return it and the push carries it.
+export interface ShareIntentRecord {
+  id: string;
+  documentId: string;
+  seq: number;
+  kind: "add" | "roleUp" | "attachGroup" | "widenAudience" | "workspaceOn";
+  delta: string;
+  baseGateHash: string | null;
+  state: "queued" | "admitted" | "anchoring" | "settled" | "failed";
+  /** the ERC-4337 user-operation hash the device got from the bundler on send */
+  userOpHash: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface InterServerEvents {
@@ -451,5 +475,14 @@ export interface ServerConfig {
   };
   wireFormat: {
     target: WireFormat;
+  };
+  /** ERC-4337 bundler JSON-RPC URL (with its key) the receipt sweep asks; unset disables the sweep */
+  bundlerRpcUrl?: string;
+  shareIntents: {
+    /** Agenda interval of the receipt sweep */
+    receiptInterval: string;
+    /** an anchoring intent younger than this is left to its executor */
+    receiptMinAgeMs: number;
+    batchSize: number;
   };
 }

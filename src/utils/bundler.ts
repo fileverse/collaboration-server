@@ -1,0 +1,64 @@
+import { config } from "../config";
+import { logger } from "../services/logger";
+
+// The receipt watcher's one external read (TEC-3404 P1). The device anchors
+// through an ERC-4337 bundler and holds a USER-OPERATION hash, not a
+// transaction hash, so settlement is asked of the bundler: the standard
+// `eth_getUserOperationReceipt`, and when that is still empty, Pimlico's
+// `pimlico_getUserOperationStatus` to tell a pending op from one the bundler
+// dropped. Mirrors the app's own confirm path (utils/account-utils.ts).
+
+export type UserOperationOutcome =
+  | { outcome: "success"; transactionHash: string | null }
+  | { outcome: "failed"; reason: string }
+  | { outcome: "pending" };
+
+// Statuses after which the bundler will never include the op (same set the app treats as failed).
+const TERMINAL_FAILURE_STATUSES = new Set(["not_found", "not_submitted", "rejected", "reverted", "failed"]);
+
+interface JsonRpcResponse<T> {
+  result?: T;
+  error?: { code?: number; message?: string };
+}
+
+const rpc = async <T>(method: string, params: unknown[]): Promise<T | undefined> => {
+  const url = config.bundlerRpcUrl;
+  if (!url) throw new Error("BUNDLER_RPC_URL is not set");
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  if (!response.ok) throw new Error(`bundler ${method} HTTP ${response.status}`);
+  const body = (await response.json()) as JsonRpcResponse<T>;
+  if (body.error) throw new Error(`bundler ${method}: ${body.error.message ?? body.error.code}`);
+  return body.result;
+};
+
+export const isBundlerConfigured = (): boolean => Boolean(config.bundlerRpcUrl);
+
+export const getUserOperationOutcome = async (userOpHash: string): Promise<UserOperationOutcome> => {
+  try {
+    const receipt = await rpc<{
+      success?: boolean;
+      reason?: string;
+      receipt?: { transactionHash?: string };
+    } | null>("eth_getUserOperationReceipt", [userOpHash]);
+    if (receipt) {
+      return receipt.success
+        ? { outcome: "success", transactionHash: receipt.receipt?.transactionHash ?? null }
+        : { outcome: "failed", reason: receipt.reason || "user operation reverted" };
+    }
+    // No receipt yet: pending, unless the bundler says it will never include it.
+    const status = await rpc<{ status?: string }>("pimlico_getUserOperationStatus", [userOpHash]);
+    const s = status?.status;
+    if (s && TERMINAL_FAILURE_STATUSES.has(s)) {
+      return { outcome: "failed", reason: `bundler status ${s}` };
+    }
+    return { outcome: "pending" };
+  } catch (error) {
+    // A read failure is indistinguishable from a slow bundler; the sweep retries next pass.
+    logger.error({ err: error }, "Error reading user operation outcome");
+    return { outcome: "pending" };
+  }
+};
