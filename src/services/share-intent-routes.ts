@@ -29,9 +29,11 @@ export async function pushIntentUpdate(
   intent: ShareIntentRecord
 ): Promise<void> {
   const sessions = await sessionManager.getNonTerminatedSessionsForDocument(documentId);
-  for (const s of sessions) {
-    io.to(getRoomName(documentId, s.sessionDid)).emit("/document/intent_update", { roomId: documentId, intent });
-  }
+  if (sessions.length === 0) return;
+  io.to(sessions.map((s) => getRoomName(documentId, s.sessionDid))).emit("/document/intent_update", {
+    roomId: documentId,
+    intent,
+  });
 }
 
 // Session lookup + owner proof, shared by the three routes. Writes the 404/403
@@ -137,6 +139,11 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps, io: Ap
       }
       if (body.userOpHash !== undefined && body.userOpHash !== null && typeof body.userOpHash !== "string") {
         res.status(400).json({ error: "userOpHash must be a string" });
+        return;
+      }
+      // The receipt sweep can only follow an anchor it has the hash for.
+      if (body.state === "anchoring" && typeof body.userOpHash !== "string") {
+        res.status(400).json({ error: "anchoring requires userOpHash" });
         return;
       }
       if (body.error !== undefined && body.error !== null && typeof body.error !== "string") {

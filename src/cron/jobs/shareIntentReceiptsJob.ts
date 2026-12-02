@@ -18,10 +18,7 @@ async function setupJob(deps: {
   io: AppServer;
   sessionManager: Pick<SessionManager, "getNonTerminatedSessionsForDocument">;
 }) {
-  if (!isBundlerConfigured()) {
-    logger.warn(`[${jobName}] BUNDLER_RPC_URL is not set; share intents left anchoring by a closed tab will not be settled server-side`);
-    return;
-  }
+  if (!isBundlerConfigured()) return;
   agenda.define(jobName, async (job: Job, done: (err?: Error) => void) => {
     try {
       const { scanned, settled, failed } = await settleAnchoringIntents({

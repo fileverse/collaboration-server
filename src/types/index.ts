@@ -484,5 +484,7 @@ export interface ServerConfig {
     /** an anchoring intent younger than this is left to its executor */
     receiptMinAgeMs: number;
     batchSize: number;
+    /** per bundler read */
+    bundlerTimeoutMs: number;
   };
 }

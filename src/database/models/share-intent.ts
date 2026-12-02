@@ -22,6 +22,8 @@ interface IShareIntent extends MongooseDocument {
   state: ShareIntentState;
   userOpHash: string | null; // ERC-4337 user-operation hash, set once the device sent the anchor
   error: string | null;
+  /** when the receipt sweep last asked the bundler about it; round-robins the scan */
+  sweptAt: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -36,14 +38,15 @@ const ShareIntentSchema = new Schema<IShareIntent>({
   state: { type: String, enum: SHARE_INTENT_STATES, required: true, default: "queued" },
   userOpHash: { type: String, default: null },
   error: { type: String, default: null },
+  sweptAt: { type: Number, default: null },
   createdAt: { type: Number, required: true },
   updatedAt: { type: Number, required: true },
 });
 
 // One ordered stream per document; the executor reads it in seq order.
 ShareIntentSchema.index({ documentId: 1, seq: 1 }, { unique: true, background: true });
-// The receipt sweep scans intents sent but not yet seen on chain.
-ShareIntentSchema.index({ state: 1, updatedAt: 1 }, { background: true });
+// The receipt sweep scans intents sent but not yet seen on chain, least recently asked first.
+ShareIntentSchema.index({ state: 1, sweptAt: 1, updatedAt: 1 }, { background: true });
 
 export const ShareIntentModel = mongoose.model<IShareIntent>("ShareIntent", ShareIntentSchema);
 export type { IShareIntent };

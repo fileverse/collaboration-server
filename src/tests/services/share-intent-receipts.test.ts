@@ -27,6 +27,7 @@ describe("settleAnchoringIntents", () => {
         anchoring("nohash", null, 0),
       ]),
       patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({ ...anchoring(id, "0x", 0), ...patch })),
+      markSwept: vi.fn(async () => undefined),
     };
     const outcomes: Record<string, UserOperationOutcome> = {
       "0x1": { outcome: "success", transactionHash: "0xtx" },
@@ -41,6 +42,7 @@ describe("settleAnchoringIntents", () => {
     });
 
     expect(store.listAnchoringOlderThan).toHaveBeenCalledWith(40_000, 50);
+    expect(store.markSwept).toHaveBeenCalledWith(["ok", "rev", "pending", "nohash"], 100_000);
     expect(out).toEqual({ scanned: 4, settled: 1, failed: 1 });
     expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "ok", { state: "settled" });
     expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "rev", { state: "failed", error: "bundler status rejected" });
@@ -50,7 +52,7 @@ describe("settleAnchoringIntents", () => {
   });
 
   it("does nothing when no intent is old enough", async () => {
-    const store = { listAnchoringOlderThan: vi.fn().mockResolvedValue([]), patchIntent: vi.fn() };
+    const store = { listAnchoringOlderThan: vi.fn().mockResolvedValue([]), patchIntent: vi.fn(), markSwept: vi.fn() };
     const out = await settleAnchoringIntents({
       store, readOutcome: vi.fn(), onUpdate: vi.fn(), now: 1, minAgeMs: 1, batchSize: 1,
     });

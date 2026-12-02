@@ -8,7 +8,7 @@ import type { UserOperationOutcome } from "../utils/bundler";
 // the bundler itself for intents left in `anchoring` longer than `minAgeMs`.
 // Best-effort: a pending or unreadable outcome is left for the next pass.
 export const settleAnchoringIntents = async (deps: {
-  store: Pick<ShareIntentStore, "listAnchoringOlderThan" | "patchIntent">;
+  store: Pick<ShareIntentStore, "listAnchoringOlderThan" | "patchIntent" | "markSwept">;
   readOutcome: (userOpHash: string) => Promise<UserOperationOutcome>;
   onUpdate: (intent: ShareIntentRecord) => Promise<void>;
   now: number;
@@ -17,6 +17,11 @@ export const settleAnchoringIntents = async (deps: {
 }): Promise<{ scanned: number; settled: number; failed: number }> => {
   const { store, readOutcome, onUpdate, now, minAgeMs, batchSize } = deps;
   const candidates = await store.listAnchoringOlderThan(now - minAgeMs, batchSize);
+  // Mark the pass first so a hung bundler read cannot pin these rows to the head of every pass.
+  await store.markSwept(
+    candidates.map((c) => c.id),
+    now
+  );
   let settled = 0;
   let failed = 0;
   for (const intent of candidates) {

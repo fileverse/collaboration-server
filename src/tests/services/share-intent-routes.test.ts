@@ -93,9 +93,9 @@ describe("share intent routes", () => {
       expect(deps.shareIntentStore.createIntent).toHaveBeenCalledWith({
         id: "i-1", documentId: "doc-1", kind: "add", delta: "sealed", baseGateHash: "bafy", state: "admitted",
       });
-      expect(io.to).toHaveBeenCalledWith("session::doc-1__s");
-      expect(io.to).toHaveBeenCalledWith("session::doc-1__s2");
-      expect(emit).toHaveBeenCalledTimes(2);
+      expect(io.to).toHaveBeenCalledTimes(1);
+      expect(io.to).toHaveBeenCalledWith(["session::doc-1__s", "session::doc-1__s2"]);
+      expect(emit).toHaveBeenCalledTimes(1);
       expect(emit).toHaveBeenCalledWith("/document/intent_update", { roomId: "doc-1", intent: stored });
       expect(r.status).toHaveBeenCalledWith(200);
       expect(r.json).toHaveBeenCalledWith({ ok: true, created: true, intent: stored });
@@ -156,6 +156,16 @@ describe("share intent routes", () => {
       expect(emit).not.toHaveBeenCalled();
     });
 
+    it("400s an anchoring move without the user-operation hash the sweep needs", async () => {
+      const r = res();
+      await createShareIntentPatchHandler(deps, io)(
+        { params: { documentId: "doc-1", intentId: "i-1" }, body: { ...ownerBody, state: "anchoring" } } as any,
+        r
+      );
+      expect(r.status).toHaveBeenCalledWith(400);
+      expect(deps.shareIntentStore.patchIntent).not.toHaveBeenCalled();
+    });
+
     it("400s on an unknown state without touching auth", async () => {
       const r = res();
       await createShareIntentPatchHandler(deps, io)(
@@ -189,8 +199,12 @@ describe("share intent routes", () => {
     });
   });
 
-  it("pushIntentUpdate targets every non-terminated session room", async () => {
+  it("pushIntentUpdate targets every non-terminated session room in one emit, and none when there are no sessions", async () => {
     await pushIntentUpdate(io, deps.sessionManager, "doc-1", intentRow() as any);
-    expect(io.to).toHaveBeenCalledTimes(2);
+    expect(io.to).toHaveBeenCalledTimes(1);
+    expect(io.to).toHaveBeenCalledWith(["session::doc-1__s", "session::doc-1__s2"]);
+    deps.sessionManager.getNonTerminatedSessionsForDocument.mockResolvedValueOnce([]);
+    await pushIntentUpdate(io, deps.sessionManager, "doc-1", intentRow() as any);
+    expect(io.to).toHaveBeenCalledTimes(1);
   });
 });

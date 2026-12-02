@@ -92,6 +92,9 @@ export class ShareIntentStore {
       // A concurrent replay of the same id lost the insert race: serve the winner.
       if ((error as { code?: number })?.code === 11000) {
         const winner = await ShareIntentModel.findById(input.id).lean();
+        if (winner && (winner as IShareIntent).documentId !== input.documentId) {
+          throw new ShareIntentConflictError("intent id already used on another document");
+        }
         if (winner) return { created: false, intent: toShareIntentRecord(winner as IShareIntent) };
       }
       logger.error({ err: error }, "Error creating share intent");
@@ -100,24 +103,39 @@ export class ShareIntentStore {
     return { created: true, intent: toShareIntentRecord(row) };
   }
 
-  /** Move an intent's state; `null` when there is no such intent on this document. */
+  /**
+   * Move an intent's state; `null` when there is no such intent on this
+   * document. One atomic update: the transition table is part of the filter,
+   * so two writers (the executor tab and the receipt sweep) cannot both pass
+   * the check and overwrite each other's terminal state.
+   */
   async patchIntent(
     documentId: string,
     intentId: string,
     patch: PatchShareIntentInput
   ): Promise<ShareIntentRecord | null> {
-    const row = await ShareIntentModel.findOne({ _id: intentId, documentId });
-    if (!row) return null;
-    if (row.state !== patch.state && !canTransition(row.state, patch.state)) {
-      throw new ShareIntentConflictError(`cannot move intent from ${row.state} to ${patch.state}`);
-    }
-    row.state = patch.state;
-    if (patch.userOpHash !== undefined) row.userOpHash = patch.userOpHash;
-    if (patch.error !== undefined) row.error = patch.error;
-    if (patch.state === "admitted") row.error = null; // Retry clears the last failure
-    row.updatedAt = Date.now();
-    await row.save();
-    return toShareIntentRecord(row);
+    const allowedFrom = (Object.keys(ALLOWED_TRANSITIONS) as ShareIntentState[]).filter(
+      (from) => from === patch.state || canTransition(from, patch.state)
+    );
+    const updated = await ShareIntentModel.findOneAndUpdate(
+      { _id: intentId, documentId, state: { $in: allowedFrom } },
+      {
+        $set: {
+          state: patch.state,
+          updatedAt: Date.now(),
+          ...(patch.userOpHash !== undefined ? { userOpHash: patch.userOpHash } : {}),
+          ...(patch.error !== undefined ? { error: patch.error } : {}),
+          ...(patch.state === "admitted" ? { error: null } : {}), // Retry clears the last failure
+        },
+      },
+      { new: true }
+    ).lean();
+    if (updated) return toShareIntentRecord(updated as IShareIntent);
+    const current = await ShareIntentModel.findOne({ _id: intentId, documentId }).lean();
+    if (!current) return null;
+    throw new ShareIntentConflictError(
+      `cannot move intent from ${(current as IShareIntent).state} to ${patch.state}`
+    );
   }
 
   /** The document's intents in seq order, optionally only those after `sinceSeq`. */
@@ -128,17 +146,28 @@ export class ShareIntentStore {
     return (rows as IShareIntent[]).map(toShareIntentRecord);
   }
 
-  /** Intents the device sent whose receipt nobody has reported for `minAgeMs`. */
+  /**
+   * Intents the device sent whose receipt nobody has reported for `minAgeMs`,
+   * least recently asked first, and none asked again within `minAgeMs`: a
+   * permanently pending op cannot sit at the head of every pass.
+   */
   async listAnchoringOlderThan(cutoffMs: number, limit: number): Promise<ShareIntentRecord[]> {
     const rows = await ShareIntentModel.find({
       state: "anchoring",
       userOpHash: { $ne: null },
       updatedAt: { $lt: cutoffMs },
+      $or: [{ sweptAt: null }, { sweptAt: { $lt: cutoffMs } }],
     })
-      .sort({ updatedAt: 1 })
+      .sort({ sweptAt: 1, updatedAt: 1 })
       .limit(limit)
       .lean();
     return (rows as IShareIntent[]).map(toShareIntentRecord);
+  }
+
+  /** Record that the sweep asked the bundler about these intents. */
+  async markSwept(intentIds: string[], at: number): Promise<void> {
+    if (intentIds.length === 0) return;
+    await ShareIntentModel.updateMany({ _id: { $in: intentIds } }, { $set: { sweptAt: at } });
   }
 }
 

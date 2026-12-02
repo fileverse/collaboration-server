@@ -28,6 +28,8 @@ const rpc = async <T>(method: string, params: unknown[]): Promise<T | undefined>
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    // A hung bundler must not stall the whole sweep behind one read.
+    signal: AbortSignal.timeout(config.shareIntents.bundlerTimeoutMs),
   });
   if (!response.ok) throw new Error(`bundler ${method} HTTP ${response.status}`);
   const body = (await response.json()) as JsonRpcResponse<T>;
@@ -44,10 +46,13 @@ export const getUserOperationOutcome = async (userOpHash: string): Promise<UserO
       reason?: string;
       receipt?: { transactionHash?: string };
     } | null>("eth_getUserOperationReceipt", [userOpHash]);
-    if (receipt) {
-      return receipt.success
-        ? { outcome: "success", transactionHash: receipt.receipt?.transactionHash ?? null }
-        : { outcome: "failed", reason: receipt.reason || "user operation reverted" };
+    // Only an explicit boolean decides; a receipt without `success` (another
+    // bundler, a degraded response) is not evidence of a revert.
+    if (receipt?.success === true) {
+      return { outcome: "success", transactionHash: receipt.receipt?.transactionHash ?? null };
+    }
+    if (receipt?.success === false) {
+      return { outcome: "failed", reason: receipt.reason || "user operation reverted" };
     }
     // No receipt yet: pending, unless the bundler says it will never include it.
     const status = await rpc<{ status?: string }>("pimlico_getUserOperationStatus", [userOpHash]);

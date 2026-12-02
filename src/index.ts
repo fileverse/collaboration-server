@@ -37,6 +37,7 @@ import {
 import { shareIntentStore } from "./services/share-intent-store";
 import { agenda } from "./cron/agenda";
 import shareIntentReceiptsJob from "./cron/jobs/shareIntentReceiptsJob";
+import { isBundlerConfigured } from "./utils/bundler";
 import { markDraining } from "./services/lifecycle";
 import { createLightNode } from "@waku/sdk";
 import protobuf from "protobufjs";
@@ -259,9 +260,18 @@ class CollaborationServer {
 
       // Receipt sweep for share intents whose executor tab went away after the
       // send. Lives here, not in the reconcile worker, because a settled intent
-      // is pushed to the document's socket rooms.
-      await agenda.start();
-      await shareIntentReceiptsJob.setupJob({ io: this.io, sessionManager });
+      // is pushed to the document's socket rooms. Optional: it needs the bundler
+      // URL, and a failure to start it never takes the web process down.
+      if (isBundlerConfigured()) {
+        try {
+          await agenda.start();
+          await shareIntentReceiptsJob.setupJob({ io: this.io, sessionManager });
+        } catch (error) {
+          logger.error({ err: error }, "share intent receipt sweep did not start; continuing without it");
+        }
+      } else {
+        logger.warn("[SHARE_INTENT_RECEIPTS] BUNDLER_RPC_URL is not set; the receipt sweep is off");
+      }
 
       // Orphan GC sweep
       this.orphanGcInterval = setInterval(
@@ -293,7 +303,7 @@ class CollaborationServer {
     if (this.orphanGcInterval) {
       clearInterval(this.orphanGcInterval);
     }
-    agenda.stop().catch((e) => logger.error({ err: e }, "agenda stop error"));
+    if (isBundlerConfigured()) agenda.stop().catch((e) => logger.error({ err: e }, "agenda stop error"));
 
     if (this.io) {
       this.io.close(() => {

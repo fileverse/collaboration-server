@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 vi.mock("../../config", () => ({
-  config: { bundlerRpcUrl: "https://bundler.test/rpc?apikey=k" },
+  config: { bundlerRpcUrl: "https://bundler.test/rpc?apikey=k", shareIntents: { bundlerTimeoutMs: 1000 } },
 }));
 
 import { getUserOperationOutcome } from "../../utils/bundler";
@@ -47,6 +47,19 @@ describe("getUserOperationOutcome", () => {
       .mockResolvedValueOnce(jsonResponse(null))
       .mockResolvedValueOnce(jsonResponse({ status: "submitted" }));
     expect(await getUserOperationOutcome("0xop")).toEqual({ outcome: "pending" });
+  });
+
+  it("treats a receipt without an explicit success flag as pending, not as a revert", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ receipt: { transactionHash: "0xtx" } }));
+    fetchMock.mockResolvedValueOnce(jsonResponse({ status: "submitted" }));
+    expect(await getUserOperationOutcome("0xop")).toEqual({ outcome: "pending" });
+  });
+
+  it("bounds every bundler read with a timeout signal", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ success: true, receipt: { transactionHash: "0xtx" } }));
+    await getUserOperationOutcome("0xop");
+    const init = fetchMock.mock.calls[0][1] as { signal?: AbortSignal };
+    expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("treats a transport or RPC error as pending so the next pass retries", async () => {
