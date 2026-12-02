@@ -12,7 +12,10 @@ export const shareIntentCounterId = (documentId: string): string => `${documentI
 // intent only leaves `failed` through Retry (failed → admitted).
 const ALLOWED_TRANSITIONS: Record<ShareIntentState, readonly ShareIntentState[]> = {
   queued: ["admitted", "failed"],
-  admitted: ["anchoring", "failed"],
+  // admitted → settled: the device finished without a publish it could report
+  // a hash for (nothing was left to anchor); taken on the device's word, as
+  // today's blocking path is.
+  admitted: ["anchoring", "settled", "failed"],
   anchoring: ["settled", "failed", "admitted"],
   settled: [],
   failed: ["admitted"],

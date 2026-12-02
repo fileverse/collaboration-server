@@ -51,7 +51,7 @@ describe("ShareIntentStore", () => {
       const out = await store.patchIntent("doc-1", "i-1", { state: "settled" });
       expect(out?.state).toBe("settled");
       const [filter, update] = findOneAndUpdate.mock.calls[0];
-      expect(filter).toEqual({ _id: "i-1", documentId: "doc-1", state: { $in: ["anchoring", "settled"] } });
+      expect(filter).toEqual({ _id: "i-1", documentId: "doc-1", state: { $in: ["admitted", "anchoring", "settled"] } });
       expect(update.$set.state).toBe("settled");
       expect(typeof update.$set.updatedAt).toBe("number");
     });

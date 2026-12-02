@@ -65,6 +65,7 @@ describe("intent state machine", () => {
   it("allows the executor's forward moves and Retry, refuses backward moves", () => {
     expect(canTransition("queued", "admitted")).toBe(true);
     expect(canTransition("admitted", "anchoring")).toBe(true);
+    expect(canTransition("admitted", "settled")).toBe(true); // finished with nothing left to anchor
     expect(canTransition("anchoring", "settled")).toBe(true);
     expect(canTransition("anchoring", "failed")).toBe(true);
     expect(canTransition("anchoring", "admitted")).toBe(true); // a dropped send goes back to the queue
