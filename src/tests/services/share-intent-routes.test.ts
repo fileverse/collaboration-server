@@ -156,6 +156,32 @@ describe("share intent routes", () => {
       expect(deps.shareIntentStore.patchIntent).not.toHaveBeenCalled();
     });
 
+    it("passes a well-formed postAnchor through and 400s a malformed one before auth", async () => {
+      const postAnchor = {
+        calls: [{ kind: "revoke", docId: "d", idHash: "h", epoch: 2, addToDenylist: true, ownerUcan: "o", identityUcan: "i" }],
+      };
+      deps.shareIntentStore.patchIntent.mockResolvedValue(intentRow({ state: "admitted" }));
+      let r = res();
+      await createShareIntentPatchHandler(deps)(
+        { params: { documentId: "doc-1", intentId: "i-1" }, body: { ...ownerBody, state: "admitted", postAnchor } } as any,
+        r
+      );
+      expect(deps.shareIntentStore.patchIntent).toHaveBeenCalledWith("doc-1", "i-1", { state: "admitted", postAnchor });
+      expect(r.status).toHaveBeenCalledWith(200);
+
+      deps.authService.verifyOwnerOp.mockClear();
+      r = res();
+      await createShareIntentPatchHandler(deps)(
+        {
+          params: { documentId: "doc-1", intentId: "i-1" },
+          body: { ...ownerBody, state: "admitted", postAnchor: { calls: [{ kind: "revoke", docId: "d", idHash: "h", epoch: 0 }] } },
+        } as any,
+        r
+      );
+      expect(r.status).toHaveBeenCalledWith(400);
+      expect(deps.authService.verifyOwnerOp).not.toHaveBeenCalled();
+    });
+
     it("400s on an unknown state without touching auth", async () => {
       const r = res();
       await createShareIntentPatchHandler(deps)(

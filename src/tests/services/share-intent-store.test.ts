@@ -57,7 +57,9 @@ describe("ShareIntentStore", () => {
       const out = await store.patchIntent("doc-1", "i-1", { state: "settled" });
       expect(out?.state).toBe("settled");
       const [filter, update] = findOneAndUpdate.mock.calls[0];
-      expect(filter).toEqual({ _id: "i-1", documentId: "doc-1", state: { $in: ["admitted", "anchoring", "settled"] } });
+      expect(filter).toEqual({
+        _id: "i-1", documentId: "doc-1", state: { $in: ["admitted", "anchoring", "anchored", "settled", "failed"] },
+      });
       expect(update.$set.state).toBe("settled");
       expect(typeof update.$set.updatedAt).toBe("number");
       expect(update.$set.settledAt).toBeInstanceOf(Date); // starts the retention clock
@@ -67,7 +69,7 @@ describe("ShareIntentStore", () => {
       findOneAndUpdate.mockReturnValue(lean(row({ state: "settled" })));
       await store.patchIntent("doc-1", "i-1", { state: "settled" }, { expectUserOpHash: "0xop" });
       expect(findOneAndUpdate.mock.calls[0][0]).toEqual({
-        _id: "i-1", documentId: "doc-1", state: { $in: ["admitted", "anchoring", "settled"] }, userOpHash: "0xop",
+        _id: "i-1", documentId: "doc-1", state: { $in: ["admitted", "anchoring", "anchored", "settled", "failed"] }, userOpHash: "0xop",
       });
 
       findOneAndUpdate.mockReturnValue(lean(null));
@@ -85,14 +87,52 @@ describe("ShareIntentStore", () => {
       expect(await store.patchIntent("doc-1", "nope", { state: "failed" })).toBeNull();
     });
 
-    it("clears the last error on Retry and carries the hash on anchoring", async () => {
+    it("clears the last error and the staged post-anchor calls on Retry, and carries the hash on anchoring", async () => {
       findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted" })));
       await store.patchIntent("doc-1", "i-1", { state: "admitted" });
-      expect(findOneAndUpdate.mock.calls[0][1].$set.error).toBeNull();
+      expect(findOneAndUpdate.mock.calls[0][1].$set).toMatchObject({ error: null, postAnchor: null, postAnchorAttempts: 0 });
       findOneAndUpdate.mockReturnValue(lean(row({ state: "anchoring", userOpHash: "0xnew" })));
       await store.patchIntent("doc-1", "i-1", { state: "anchoring", userOpHash: "0xnew" });
       expect(findOneAndUpdate.mock.calls[1][1].$set.userOpHash).toBe("0xnew");
     });
+
+    it("stages the post-anchor calls the device sends before its anchor", async () => {
+      const postAnchor = {
+        calls: [{ kind: "revoke" as const, docId: "d", idHash: "h", epoch: 2, addToDenylist: true, ownerUcan: "o", identityUcan: "i" }],
+      };
+      findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted", postAnchor })));
+      await store.patchIntent("doc-1", "i-1", { state: "admitted", postAnchor });
+      expect(findOneAndUpdate.mock.calls[0][1].$set.postAnchor).toEqual(postAnchor);
+    });
+  });
+
+  it("lists anchored rows with calls owed for the gate pass, least recently swept first", async () => {
+    const chain = {
+      sort: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue([row({ state: "anchored", postAnchor: { calls: [] }, postAnchorAttempts: 2 })]),
+    };
+    find.mockReturnValue(chain);
+    const out = await store.listAnchoredOlderThan(40, 10);
+    expect(find).toHaveBeenCalledWith({
+      state: "anchored",
+      postAnchor: { $ne: null },
+      updatedAt: { $lt: 40 },
+      $or: [{ sweptAt: null }, { sweptAt: { $lt: 40 } }],
+    });
+    expect(chain.sort).toHaveBeenCalledWith({ sweptAt: 1, updatedAt: 1 });
+    expect(out[0]).toMatchObject({ id: "i-1", postAnchorAttempts: 2, postAnchor: { calls: [] } });
+  });
+
+  it("counts a failed post-anchor attempt only while the row is still anchored", async () => {
+    findOneAndUpdate.mockReturnValueOnce(lean(row({ state: "anchored", postAnchorAttempts: 3 })));
+    expect(await store.recordPostAnchorAttempt("doc-1", "i-1", "gate down")).toBe(3);
+    const [filter, update] = findOneAndUpdate.mock.calls[0];
+    expect(filter).toEqual({ _id: "i-1", documentId: "doc-1", state: "anchored" });
+    expect(update.$inc).toEqual({ postAnchorAttempts: 1 });
+    expect(update.$set.error).toBe("gate down");
+    findOneAndUpdate.mockReturnValueOnce(lean(null));
+    expect(await store.recordPostAnchorAttempt("doc-1", "i-1", "gate down")).toBeNull();
   });
 
   describe("createIntent", () => {

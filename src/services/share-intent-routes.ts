@@ -4,7 +4,7 @@ import type { ShareIntentRecord } from "../types/index";
 import type { AuthService } from "./auth";
 import type { SessionManager } from "./session-manager";
 import { ShareIntentConflictError, type ShareIntentStore } from "./share-intent-store";
-import { SHARE_INTENT_KINDS, SHARE_INTENT_STATES } from "../database/models";
+import { SHARE_INTENT_KINDS, SHARE_INTENT_STATES, type ShareIntentPostAnchor } from "../database/models";
 import { logger } from "./logger";
 
 // Share intents (TEC-3404 P1): the owner's device POSTs one per sharing click,
@@ -60,6 +60,34 @@ const isKind = (v: unknown): v is ShareIntentRecord["kind"] =>
 const isState = (v: unknown): v is ShareIntentRecord["state"] =>
   typeof v === "string" && (SHARE_INTENT_STATES as readonly string[]).includes(v);
 
+const MAX_POST_ANCHOR_CALLS = 4;
+
+// Shape check only: the server never reads a token or calls the gate on a
+// PATCH. The worker runs these calls on the receipt (P2).
+const isPostAnchor = (v: unknown): v is ShareIntentPostAnchor => {
+  if (!v || typeof v !== "object") return false;
+  const calls = (v as { calls?: unknown }).calls;
+  if (!Array.isArray(calls) || calls.length === 0 || calls.length > MAX_POST_ANCHOR_CALLS) return false;
+  return calls.every((c) => {
+    if (!c || typeof c !== "object") return false;
+    const call = c as Record<string, unknown>;
+    return (
+      call.kind === "revoke" &&
+      typeof call.docId === "string" &&
+      call.docId.length > 0 &&
+      typeof call.idHash === "string" &&
+      call.idHash.length > 0 &&
+      Number.isInteger(call.epoch) &&
+      (call.epoch as number) >= 1 &&
+      typeof call.addToDenylist === "boolean" &&
+      typeof call.ownerUcan === "string" &&
+      call.ownerUcan.length > 0 &&
+      // the identity proof is optional at the gate (legacy docs have no binding)
+      (call.identityUcan === undefined || (typeof call.identityUcan === "string" && call.identityUcan.length > 0))
+    );
+  });
+};
+
 /** POST /documents/:documentId/intents — body { sessionDid, identityToken, intent } */
 export function createShareIntentCreateHandler(deps: ShareIntentRouteDeps) {
   return async (req: Request, res: Response): Promise<void> => {
@@ -109,7 +137,7 @@ export function createShareIntentCreateHandler(deps: ShareIntentRouteDeps) {
   };
 }
 
-/** PATCH /documents/:documentId/intents/:intentId — body { sessionDid, identityToken, state, userOpHash?, error? } */
+/** PATCH /documents/:documentId/intents/:intentId — body { sessionDid, identityToken, state, userOpHash?, error?, postAnchor? } */
 export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
   return async (req: Request, res: Response): Promise<void> => {
     try {
@@ -132,6 +160,10 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
         res.status(400).json({ error: "error must be a string" });
         return;
       }
+      if (body.postAnchor !== undefined && body.postAnchor !== null && !isPostAnchor(body.postAnchor)) {
+        res.status(400).json({ error: "postAnchor is invalid" });
+        return;
+      }
 
       if (!(await authorizeOwner(deps, "patch", documentId, body, res))) return;
 
@@ -139,6 +171,7 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
         state: body.state,
         ...(body.userOpHash !== undefined ? { userOpHash: body.userOpHash as string | null } : {}),
         ...(body.error !== undefined ? { error: body.error as string | null } : {}),
+        ...(body.postAnchor !== undefined ? { postAnchor: body.postAnchor as ShareIntentPostAnchor | null } : {}),
       });
       if (!updated) {
         res.status(404).json({ error: "Intent not found" });

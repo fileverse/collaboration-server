@@ -1,5 +1,5 @@
 import { CounterModel, ShareIntentModel } from "../database/models";
-import type { IShareIntent, ShareIntentKind, ShareIntentState } from "../database/models";
+import type { IShareIntent, ShareIntentKind, ShareIntentPostAnchor, ShareIntentState } from "../database/models";
 import type { ShareIntentRecord } from "../types/index";
 import { logger } from "./logger";
 
@@ -16,9 +16,15 @@ const ALLOWED_TRANSITIONS: Record<ShareIntentState, readonly ShareIntentState[]>
   // a hash for (nothing was left to anchor); taken on the device's word, as
   // today's blocking path is.
   admitted: ["anchoring", "settled", "failed"],
-  anchoring: ["settled", "failed", "admitted"],
+  // anchoring → anchored: the worker saw the receipt and the row owes a gate
+  // call (P2). The device's tab, when alive, makes that call itself and moves
+  // straight to settled.
+  anchoring: ["anchored", "settled", "failed", "admitted"],
+  anchored: ["settled", "failed"],
   settled: [],
-  failed: ["admitted"],
+  // failed → settled: the device made the change another way (P2: a cut the
+  // executor refused ran on the panel's blocking path), so the row is closed.
+  failed: ["admitted", "settled"],
 };
 
 export const canTransition = (from: ShareIntentState, to: ShareIntentState): boolean =>
@@ -54,7 +60,21 @@ export interface PatchShareIntentInput {
   state: ShareIntentState;
   userOpHash?: string | null;
   error?: string | null;
+  /** the gate calls owed after the receipt (P2); staged by the device before it sends the anchor */
+  postAnchor?: ShareIntentPostAnchor | null;
 }
+
+/** A stored row with the fields the worker needs that the wire record leaves out. */
+export interface ShareIntentWorkerRow extends ShareIntentRecord {
+  postAnchor: ShareIntentPostAnchor | null;
+  postAnchorAttempts: number;
+}
+
+const toWorkerRow = (row: IShareIntent): ShareIntentWorkerRow => ({
+  ...toShareIntentRecord(row),
+  postAnchor: row.postAnchor ?? null,
+  postAnchorAttempts: row.postAnchorAttempts ?? 0,
+});
 
 export interface PatchShareIntentOptions {
   /**
@@ -149,7 +169,10 @@ export class ShareIntentStore {
           updatedAt: now,
           ...(patch.userOpHash !== undefined ? { userOpHash: patch.userOpHash } : {}),
           ...(patch.error !== undefined ? { error: patch.error } : {}),
-          ...(patch.state === "admitted" ? { error: null } : {}), // Retry clears the last failure
+          // Retry clears the last failure and the calls staged for the run that
+          // failed: the next run stages its own, at the epoch it lands on.
+          ...(patch.state === "admitted" ? { error: null, postAnchor: null, postAnchorAttempts: 0 } : {}),
+          ...(patch.postAnchor !== undefined ? { postAnchor: patch.postAnchor } : {}),
           ...(patch.state === "settled" ? { settledAt: new Date(now) } : {}), // starts the retention clock
         },
       },
@@ -186,17 +209,48 @@ export class ShareIntentStore {
    * least recently asked first, and none asked again within `minAgeMs`: a
    * permanently pending op cannot sit at the head of every pass.
    */
-  async listAnchoringOlderThan(cutoffMs: number, limit: number): Promise<ShareIntentRecord[]> {
+  async listAnchoringOlderThan(cutoffMs: number, limit: number): Promise<ShareIntentWorkerRow[]> {
+    return this.listForSweep({ state: "anchoring", userOpHash: { $ne: null } }, cutoffMs, limit);
+  }
+
+  /**
+   * Intents whose receipt landed with a gate call still owed (P2), untouched
+   * for `minAgeMs`: the device's tab did not finish the call, so the worker
+   * runs it with the op-scoped tokens the device staged.
+   */
+  async listAnchoredOlderThan(cutoffMs: number, limit: number): Promise<ShareIntentWorkerRow[]> {
+    return this.listForSweep({ state: "anchored", postAnchor: { $ne: null } }, cutoffMs, limit);
+  }
+
+  private async listForSweep(
+    match: Record<string, unknown>,
+    cutoffMs: number,
+    limit: number
+  ): Promise<ShareIntentWorkerRow[]> {
     const rows = await ShareIntentModel.find({
-      state: "anchoring",
-      userOpHash: { $ne: null },
+      ...match,
       updatedAt: { $lt: cutoffMs },
       $or: [{ sweptAt: null }, { sweptAt: { $lt: cutoffMs } }],
     })
       .sort({ sweptAt: 1, updatedAt: 1 })
       .limit(limit)
       .lean();
-    return (rows as IShareIntent[]).map(toShareIntentRecord);
+    return (rows as IShareIntent[]).map(toWorkerRow);
+  }
+
+  /**
+   * One more worker pass could not finish the row's post-anchor calls. Counts
+   * the attempt and keeps the gate's last error on the row; the row stays
+   * `anchored` for the next pass. Returns the attempts so far, or null when
+   * the row is no longer anchored (the tab finished it meanwhile).
+   */
+  async recordPostAnchorAttempt(documentId: string, intentId: string, error: string): Promise<number | null> {
+    const updated = await ShareIntentModel.findOneAndUpdate(
+      { _id: intentId, documentId, state: "anchored" },
+      { $inc: { postAnchorAttempts: 1 }, $set: { error, updatedAt: Date.now() } },
+      { new: true }
+    ).lean();
+    return updated ? ((updated as IShareIntent).postAnchorAttempts ?? 0) : null;
   }
 
   /** Record that the sweep asked the bundler about these intents. */

@@ -359,10 +359,19 @@ export interface ShareIntentRecord {
   id: string;
   documentId: string;
   seq: number;
-  kind: "add" | "roleUp" | "attachGroup" | "widenAudience" | "workspaceOn";
+  kind:
+    | "add"
+    | "roleUp"
+    | "attachGroup"
+    | "widenAudience"
+    | "workspaceOn"
+    | "remove"
+    | "roleDown"
+    | "detachGroup"
+    | "narrowAudience";
   delta: string;
   baseGateHash: string | null;
-  state: "queued" | "admitted" | "anchoring" | "settled" | "failed";
+  state: "queued" | "admitted" | "anchoring" | "anchored" | "settled" | "failed";
   /** the ERC-4337 user-operation hash the device got from the bundler on send */
   userOpHash: string | null;
   error: string | null;
@@ -442,6 +451,8 @@ export interface ServerConfig {
   };
   gate: {
     did: string | undefined;
+    /** the gate's base URL, for the reconcile worker's post-anchor calls (P2) */
+    url: string | undefined;
   };
   rateLimit: {
     windowMs: number;
@@ -478,6 +489,10 @@ export interface ServerConfig {
     batchSize: number;
     /** per bundler read */
     bundlerTimeoutMs: number;
+    /** per gate call from the worker */
+    gateTimeoutMs: number;
+    /** transient gate failures a post-anchor call may hit before the intent fails */
+    postAnchorMaxAttempts: number;
     /** how long a settled intent stays listed before Mongo expires it */
     settledTtlSeconds: number;
   };

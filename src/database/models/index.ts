@@ -13,4 +13,6 @@ export {
   type IShareIntent,
   type ShareIntentKind,
   type ShareIntentState,
+  type ShareIntentPostAnchor,
+  type ShareIntentPostAnchorCall,
 } from "./share-intent";

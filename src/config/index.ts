@@ -56,6 +56,8 @@ export const config: ServerConfig = {
   },
   gate: {
     did: process.env.GATE_DID,
+    /** the gate's base URL; the reconcile worker's post-anchor calls go here (P2) */
+    url: process.env.GATE_URL || undefined,
   },
   webhook: {
     apiKey: process.env.COLLAB_WEBHOOK_API_KEY,
@@ -70,5 +72,8 @@ export const config: ServerConfig = {
     batchSize: positiveInt(process.env.SHARE_INTENT_RECEIPT_BATCH, 100),
     bundlerTimeoutMs: positiveInt(process.env.SHARE_INTENT_BUNDLER_TIMEOUT_MS, 10000),
     settledTtlSeconds: positiveInt(process.env.SHARE_INTENT_SETTLED_TTL_SECONDS, 7 * 24 * 60 * 60),
+    gateTimeoutMs: positiveInt(process.env.SHARE_INTENT_GATE_TIMEOUT_MS, 10000),
+    /** worker passes a post-anchor call may fail on a transient gate error before the intent fails */
+    postAnchorMaxAttempts: positiveInt(process.env.SHARE_INTENT_POST_ANCHOR_MAX_ATTEMPTS, 10),
   },
 };

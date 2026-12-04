@@ -1,5 +1,7 @@
-import type { ShareIntentStore } from "./share-intent-store";
+import type { ShareIntentStore, ShareIntentWorkerRow } from "./share-intent-store";
 import type { UserOperationOutcome } from "../utils/bundler";
+import type { GateCallOutcome } from "../utils/gate";
+import type { ShareIntentPostAnchorCall } from "../database/models";
 
 // The receipt sweep (TEC-3404 P1): an intent the device marked `anchoring`
 // with its user-operation hash normally gets its `settled` PATCH from the
@@ -10,13 +12,59 @@ import type { UserOperationOutcome } from "../utils/bundler";
 // executor runs it again; only a revert or an explicit failure marks `failed`.
 // Every write is conditioned on the hash the pass read, so a tab that re-sent
 // the anchor meanwhile is never overwritten with a verdict on the old one.
+//
+// P2: an included anchor whose row carries `postAnchor` still owes the gate a
+// call (the revoke that advances the gate's epoch). The row moves to
+// `anchored` and the call runs at once with the staged op-scoped tokens; a
+// transient gate error leaves it `anchored` for the gate pass below.
+
+export interface PostAnchorDeps {
+  store: Pick<ShareIntentStore, "patchIntent" | "recordPostAnchorAttempt">;
+  callGate: (call: ShareIntentPostAnchorCall) => Promise<GateCallOutcome>;
+  /** transient gate failures tolerated before the row fails */
+  maxAttempts: number;
+}
+
+export type PostAnchorResult = "settled" | "retry" | "failed" | "gone";
+
+/**
+ * Run the row's post-anchor calls in order. A stale epoch is final for a
+ * denylisting revoke: the gate moved past the target without this member's
+ * cut, so the change must run again from the panel (Retry re-anchors at the
+ * current epoch and revokes there). For a mechanical epoch bump a stale
+ * epoch means the bump already happened.
+ */
+export const runPostAnchor = async (row: ShareIntentWorkerRow, deps: PostAnchorDeps): Promise<PostAnchorResult> => {
+  const calls = row.postAnchor?.calls ?? [];
+  for (const call of calls) {
+    const result = await deps.callGate(call);
+    if (result.outcome === "ok") continue;
+    if (result.outcome === "stale-epoch" && !call.addToDenylist) continue;
+    const reason =
+      result.outcome === "stale-epoch"
+        ? "the access gate moved on before this change applied; retry it"
+        : result.reason;
+    if (result.outcome === "unavailable") {
+      const attempts = await deps.store.recordPostAnchorAttempt(row.documentId, row.id, reason);
+      if (attempts === null) return "gone";
+      if (attempts < deps.maxAttempts) return "retry";
+    }
+    const failed = await deps.store.patchIntent(row.documentId, row.id, { state: "failed", error: reason });
+    return failed ? "failed" : "gone";
+  }
+  const settled = await deps.store.patchIntent(row.documentId, row.id, { state: "settled" });
+  return settled ? "settled" : "gone";
+};
+
 export const settleAnchoringIntents = async (deps: {
-  store: Pick<ShareIntentStore, "listAnchoringOlderThan" | "patchIntent" | "markSwept">;
+  store: Pick<ShareIntentStore, "listAnchoringOlderThan" | "patchIntent" | "markSwept" | "recordPostAnchorAttempt">;
   readOutcome: (userOpHash: string) => Promise<UserOperationOutcome>;
+  callGate: PostAnchorDeps["callGate"];
+  maxAttempts: number;
   now: number;
   minAgeMs: number;
   batchSize: number;
-}): Promise<{ scanned: number; settled: number; failed: number; requeued: number }> => {
+}): Promise<{ scanned: number; settled: number; anchored: number; failed: number; requeued: number }> => {
   const { store, readOutcome, now, minAgeMs, batchSize } = deps;
   const candidates = await store.listAnchoringOlderThan(now - minAgeMs, batchSize);
   // Mark the pass first so a hung bundler read cannot pin these rows to the head of every pass.
@@ -25,15 +73,17 @@ export const settleAnchoringIntents = async (deps: {
     now
   );
   let settled = 0;
+  let anchored = 0;
   let failed = 0;
   let requeued = 0;
   for (const intent of candidates) {
     if (!intent.userOpHash) continue;
     const result = await readOutcome(intent.userOpHash);
     if (result.outcome === "pending") continue;
+    const owesGate = result.outcome === "success" && intent.postAnchor !== null;
     const patch =
       result.outcome === "success"
-        ? { state: "settled" as const }
+        ? { state: owesGate ? ("anchored" as const) : ("settled" as const) }
         : result.outcome === "failed"
           ? { state: "failed" as const, error: result.reason }
           : { state: "admitted" as const, userOpHash: null, error: null };
@@ -41,9 +91,44 @@ export const settleAnchoringIntents = async (deps: {
       expectUserOpHash: intent.userOpHash,
     });
     if (!updated) continue;
-    if (result.outcome === "success") settled++;
+    if (owesGate) {
+      const outcome = await runPostAnchor(intent, { store, callGate: deps.callGate, maxAttempts: deps.maxAttempts });
+      if (outcome === "settled") settled++;
+      else if (outcome === "failed") failed++;
+      else if (outcome === "retry") anchored++;
+    } else if (result.outcome === "success") settled++;
     else if (result.outcome === "failed") failed++;
     else requeued++;
   }
-  return { scanned: candidates.length, settled, failed, requeued };
+  return { scanned: candidates.length, settled, anchored, failed, requeued };
+};
+
+/**
+ * The gate pass (P2): rows left `anchored` for `minAgeMs`, least recently
+ * asked first. The device's tab did not finish the call; this runs it.
+ */
+export const settleAnchoredIntents = async (deps: {
+  store: Pick<ShareIntentStore, "listAnchoredOlderThan" | "patchIntent" | "markSwept" | "recordPostAnchorAttempt">;
+  callGate: PostAnchorDeps["callGate"];
+  maxAttempts: number;
+  now: number;
+  minAgeMs: number;
+  batchSize: number;
+}): Promise<{ scanned: number; settled: number; retried: number; failed: number }> => {
+  const { store, now, minAgeMs, batchSize } = deps;
+  const candidates = await store.listAnchoredOlderThan(now - minAgeMs, batchSize);
+  await store.markSwept(
+    candidates.map((c) => c.id),
+    now
+  );
+  let settled = 0;
+  let retried = 0;
+  let failed = 0;
+  for (const row of candidates) {
+    const outcome = await runPostAnchor(row, { store, callGate: deps.callGate, maxAttempts: deps.maxAttempts });
+    if (outcome === "settled") settled++;
+    else if (outcome === "failed") failed++;
+    else if (outcome === "retry") retried++;
+  }
+  return { scanned: candidates.length, settled, retried, failed };
 };
