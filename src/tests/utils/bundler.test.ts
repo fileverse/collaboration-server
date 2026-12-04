@@ -36,17 +36,24 @@ describe("getUserOperationOutcome", () => {
     expect(await getUserOperationOutcome("0xop")).toEqual({ outcome: "failed", reason: "AA23 reverted" });
   });
 
-  it("falls back to the status call when there is no receipt: terminal statuses fail, others stay pending", async () => {
+  it("falls back to the status call when there is no receipt: reverted fails, rejected is dropped, submitted and not_submitted stay pending", async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse(null))
-      .mockResolvedValueOnce(jsonResponse({ status: "rejected" }));
-    expect(await getUserOperationOutcome("0xop")).toEqual({ outcome: "failed", reason: "bundler status rejected" });
+      .mockResolvedValueOnce(jsonResponse({ status: "reverted" }));
+    expect(await getUserOperationOutcome("0xop")).toEqual({ outcome: "failed", reason: "bundler status reverted" });
     expect(methodOf(fetchMock.mock.calls[1])).toBe("pimlico_getUserOperationStatus");
 
     fetchMock
       .mockResolvedValueOnce(jsonResponse(null))
-      .mockResolvedValueOnce(jsonResponse({ status: "submitted" }));
-    expect(await getUserOperationOutcome("0xop")).toEqual({ outcome: "pending" });
+      .mockResolvedValueOnce(jsonResponse({ status: "rejected" }));
+    expect(await getUserOperationOutcome("0xop")).toEqual({ outcome: "dropped", reason: "bundler status rejected" });
+
+    for (const status of ["submitted", "not_submitted", "queued"]) {
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse(null))
+        .mockResolvedValueOnce(jsonResponse({ status }));
+      expect(await getUserOperationOutcome("0xop")).toEqual({ outcome: "pending" });
+    }
   });
 
   it("treats a receipt without an explicit success flag as pending, not as a revert", async () => {

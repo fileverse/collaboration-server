@@ -1,39 +1,22 @@
 import type { Request, Response } from "express";
 import type { Hex } from "viem";
-import type { AppServer, ShareIntentRecord } from "../types/index";
+import type { ShareIntentRecord } from "../types/index";
 import type { AuthService } from "./auth";
 import type { SessionManager } from "./session-manager";
 import { ShareIntentConflictError, type ShareIntentStore } from "./share-intent-store";
 import { SHARE_INTENT_KINDS, SHARE_INTENT_STATES } from "../database/models";
-import { getRoomName } from "./socket-handlers";
 import { logger } from "./logger";
 
 // Share intents (TEC-3404 P1): the owner's device POSTs one per sharing click,
-// the executor tab PATCHes state as it anchors, every session of the document
-// is pushed each change. Authorised like every owner op: the caller's session
-// must exist and its identity token must prove the bound owner identity.
+// the executor tab PATCHes state as it anchors, and every tab reads the list
+// when its share panel opens (no push: the server stores, the device pulls).
+// Authorised like every owner op: the caller's session must exist and its
+// identity token must prove the bound owner identity.
 
 export interface ShareIntentRouteDeps {
   authService: Pick<AuthService, "verifyOwnerOp">;
-  sessionManager: Pick<SessionManager, "getSession" | "getNonTerminatedSessionsForDocument">;
+  sessionManager: Pick<SessionManager, "getSession">;
   shareIntentStore: Pick<ShareIntentStore, "createIntent" | "patchIntent" | "listIntents">;
-}
-
-type PushDeps = Pick<SessionManager, "getNonTerminatedSessionsForDocument">;
-
-/** Emit the changed intent to every non-terminated session room of the document. */
-export async function pushIntentUpdate(
-  io: AppServer,
-  sessionManager: PushDeps,
-  documentId: string,
-  intent: ShareIntentRecord
-): Promise<void> {
-  const sessions = await sessionManager.getNonTerminatedSessionsForDocument(documentId);
-  if (sessions.length === 0) return;
-  io.to(sessions.map((s) => getRoomName(documentId, s.sessionDid))).emit("/document/intent_update", {
-    roomId: documentId,
-    intent,
-  });
 }
 
 // Session lookup + owner proof, shared by the three routes. Writes the 404/403
@@ -78,7 +61,7 @@ const isState = (v: unknown): v is ShareIntentRecord["state"] =>
   typeof v === "string" && (SHARE_INTENT_STATES as readonly string[]).includes(v);
 
 /** POST /documents/:documentId/intents — body { sessionDid, identityToken, intent } */
-export function createShareIntentCreateHandler(deps: ShareIntentRouteDeps, io: AppServer) {
+export function createShareIntentCreateHandler(deps: ShareIntentRouteDeps) {
   return async (req: Request, res: Response): Promise<void> => {
     try {
       const documentId = req.params.documentId;
@@ -114,7 +97,6 @@ export function createShareIntentCreateHandler(deps: ShareIntentRouteDeps, io: A
         baseGateHash,
         state,
       });
-      if (created) await pushIntentUpdate(io, deps.sessionManager, documentId, stored);
       res.status(200).json({ ok: true, created, intent: stored });
     } catch (error) {
       if (error instanceof ShareIntentConflictError) {
@@ -128,7 +110,7 @@ export function createShareIntentCreateHandler(deps: ShareIntentRouteDeps, io: A
 }
 
 /** PATCH /documents/:documentId/intents/:intentId — body { sessionDid, identityToken, state, userOpHash?, error? } */
-export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps, io: AppServer) {
+export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
   return async (req: Request, res: Response): Promise<void> => {
     try {
       const { documentId, intentId } = req.params;
@@ -162,7 +144,6 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps, io: Ap
         res.status(404).json({ error: "Intent not found" });
         return;
       }
-      await pushIntentUpdate(io, deps.sessionManager, documentId, updated);
       res.status(200).json({ ok: true, intent: updated });
     } catch (error) {
       if (error instanceof ShareIntentConflictError) {
@@ -176,23 +157,27 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps, io: Ap
 }
 
 /**
- * POST /documents/:documentId/intents/list — body { sessionDid, identityToken, since? }
+ * POST /documents/:documentId/intents/list — body { sessionDid, identityToken, includeSettled? }
  * An owner-authorised read (the repo's authorised reads carry their proof in a
- * POST body, as the rotation record does). `since` = the last seq the caller
- * holds; omit for the whole stream.
+ * POST body, as the rotation record does). Returns the document's open and
+ * failed intents in seq order; `includeSettled: true` adds the settled ones
+ * still within their retention, for a tab that wants to see its own open
+ * intents reach `settled`. There is no `since` cursor: the per-document
+ * counter is not a clock.
  */
 export function createShareIntentListHandler(deps: ShareIntentRouteDeps) {
   return async (req: Request, res: Response): Promise<void> => {
     try {
       const documentId = req.params.documentId;
       const body = (req.body || {}) as Record<string, unknown>;
-      const since = body.since === undefined ? 0 : Number(body.since);
-      if (!Number.isFinite(since) || since < 0) {
-        res.status(400).json({ error: "since must be a non-negative number" });
+      if (body.includeSettled !== undefined && typeof body.includeSettled !== "boolean") {
+        res.status(400).json({ error: "includeSettled must be a boolean" });
         return;
       }
       if (!(await authorizeOwner(deps, "list", documentId, body, res))) return;
-      const intents = await deps.shareIntentStore.listIntents(documentId, since);
+      const intents = await deps.shareIntentStore.listIntents(documentId, {
+        includeSettled: body.includeSettled === true,
+      });
       res.status(200).json({ ok: true, intents });
     } catch (error) {
       logger.error({ err: error }, "[share-intent:list] failed");

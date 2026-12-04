@@ -4,8 +4,13 @@ const findById = vi.fn();
 const findOne = vi.fn();
 const findOneAndUpdate = vi.fn();
 const updateMany = vi.fn();
+const find = vi.fn();
 const counterFindOneAndUpdate = vi.fn();
 const save = vi.fn();
+
+vi.mock("../../config/index", () => ({
+  config: { shareIntents: { settledTtlSeconds: 1 } },
+}));
 
 vi.mock("../../database/models", () => ({
   ShareIntentModel: Object.assign(
@@ -15,6 +20,7 @@ vi.mock("../../database/models", () => ({
       findOne: (...a: unknown[]) => findOne(...a),
       findOneAndUpdate: (...a: unknown[]) => findOneAndUpdate(...a),
       updateMany: (...a: unknown[]) => updateMany(...a),
+      find: (...a: unknown[]) => find(...a),
     }
   ),
   CounterModel: { findOneAndUpdate: (...a: unknown[]) => counterFindOneAndUpdate(...a) },
@@ -54,6 +60,19 @@ describe("ShareIntentStore", () => {
       expect(filter).toEqual({ _id: "i-1", documentId: "doc-1", state: { $in: ["admitted", "anchoring", "settled"] } });
       expect(update.$set.state).toBe("settled");
       expect(typeof update.$set.updatedAt).toBe("number");
+      expect(update.$set.settledAt).toBeInstanceOf(Date); // starts the retention clock
+    });
+
+    it("conditions the write on the hash the caller read, and answers null (not a conflict) when the row moved on", async () => {
+      findOneAndUpdate.mockReturnValue(lean(row({ state: "settled" })));
+      await store.patchIntent("doc-1", "i-1", { state: "settled" }, { expectUserOpHash: "0xop" });
+      expect(findOneAndUpdate.mock.calls[0][0]).toEqual({
+        _id: "i-1", documentId: "doc-1", state: { $in: ["admitted", "anchoring", "settled"] }, userOpHash: "0xop",
+      });
+
+      findOneAndUpdate.mockReturnValue(lean(null));
+      findOne.mockReturnValueOnce(lean(row({ state: "anchoring", userOpHash: "0xresent" })));
+      expect(await store.patchIntent("doc-1", "i-1", { state: "settled" }, { expectUserOpHash: "0xop" })).toBeNull();
     });
 
     it("refuses a move the table forbids with a conflict, and reports a missing intent as null", async () => {
@@ -108,6 +127,18 @@ describe("ShareIntentStore", () => {
         })
       ).rejects.toBeInstanceOf(ShareIntentConflictError);
     });
+  });
+
+  it("lists open and failed intents by default and settled ones only on request", async () => {
+    const chain = { sort: vi.fn().mockReturnThis(), lean: vi.fn().mockResolvedValue([row({ state: "queued" })]) };
+    find.mockReturnValue(chain);
+    const out = await store.listIntents("doc-1");
+    expect(find).toHaveBeenCalledWith({ documentId: "doc-1", state: { $ne: "settled" } });
+    expect(chain.sort).toHaveBeenCalledWith({ seq: 1 });
+    expect(out[0].id).toBe("i-1");
+
+    await store.listIntents("doc-1", { includeSettled: true });
+    expect(find).toHaveBeenLastCalledWith({ documentId: "doc-1" });
   });
 
   it("markSwept stamps the given intents and skips an empty list", async () => {

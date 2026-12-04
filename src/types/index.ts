@@ -352,17 +352,9 @@ export interface ServerToClientEvents {
   "/session/epoch_available": (data: EpochAvailablePayload) => void;
   "/session/cutover": (data: CutoverPayload) => void;
   "/document/wire_format": (data: WireFormatPayload) => void;
-  "/document/intent_update": (data: ShareIntentUpdatePayload) => void;
 }
 
-// A share intent changed (created, state moved, settled by the receipt sweep).
-// Pushed to every non-terminated session of the document (TEC-3404 P1).
-export interface ShareIntentUpdatePayload {
-  roomId: string;
-  intent: ShareIntentRecord;
-}
-
-// Wire shape of a share intent, as the routes return it and the push carries it.
+// Wire shape of a share intent, as the routes return it.
 export interface ShareIntentRecord {
   id: string;
   documentId: string;
@@ -486,5 +478,7 @@ export interface ServerConfig {
     batchSize: number;
     /** per bundler read */
     bundlerTimeoutMs: number;
+    /** how long a settled intent stays listed before Mongo expires it */
+    settledTtlSeconds: number;
   };
 }

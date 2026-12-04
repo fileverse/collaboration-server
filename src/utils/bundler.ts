@@ -11,10 +11,16 @@ import { logger } from "../services/logger";
 export type UserOperationOutcome =
   | { outcome: "success"; transactionHash: string | null }
   | { outcome: "failed"; reason: string }
+  /** the bundler will never include this send; the change itself can be sent again */
+  | { outcome: "dropped"; reason: string }
   | { outcome: "pending" };
 
-// Statuses after which the bundler will never include the op (same set the app treats as failed).
-const TERMINAL_FAILURE_STATUSES = new Set(["not_found", "not_submitted", "rejected", "reverted", "failed"]);
+// The op was included and reverted, or the bundler reports it failed: the change failed.
+const FAILED_STATUSES = new Set(["reverted", "failed"]);
+// The bundler gave up on this send before inclusion: nothing landed, send again.
+// `not_submitted` is NOT here: on Sepolia an op routinely sits unsubmitted for
+// longer than the sweep's minimum age, and it may still go through.
+const DROPPED_STATUSES = new Set(["rejected", "not_found"]);
 
 interface JsonRpcResponse<T> {
   result?: T;
@@ -57,8 +63,11 @@ export const getUserOperationOutcome = async (userOpHash: string): Promise<UserO
     // No receipt yet: pending, unless the bundler says it will never include it.
     const status = await rpc<{ status?: string }>("pimlico_getUserOperationStatus", [userOpHash]);
     const s = status?.status;
-    if (s && TERMINAL_FAILURE_STATUSES.has(s)) {
+    if (s && FAILED_STATUSES.has(s)) {
       return { outcome: "failed", reason: `bundler status ${s}` };
+    }
+    if (s && DROPPED_STATUSES.has(s)) {
+      return { outcome: "dropped", reason: `bundler status ${s}` };
     }
     return { outcome: "pending" };
   } catch (error) {

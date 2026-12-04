@@ -18,12 +18,13 @@ const anchoring = (id: string, userOpHash: string | null, updatedAt: number) => 
 });
 
 describe("settleAnchoringIntents", () => {
-  it("settles included ops, fails dropped or reverted ones, leaves pending ones, and pushes each change", async () => {
+  it("settles included ops, fails reverted ones, requeues dropped sends, leaves pending ones, and conditions every write on the hash it read", async () => {
     const store = {
       listAnchoringOlderThan: vi.fn().mockResolvedValue([
         anchoring("ok", "0x1", 0),
         anchoring("rev", "0x2", 0),
         anchoring("pending", "0x3", 0),
+        anchoring("dropped", "0x4", 0),
         anchoring("nohash", null, 0),
       ]),
       patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({ ...anchoring(id, "0x", 0), ...patch })),
@@ -31,32 +32,50 @@ describe("settleAnchoringIntents", () => {
     };
     const outcomes: Record<string, UserOperationOutcome> = {
       "0x1": { outcome: "success", transactionHash: "0xtx" },
-      "0x2": { outcome: "failed", reason: "bundler status rejected" },
+      "0x2": { outcome: "failed", reason: "bundler status reverted" },
       "0x3": { outcome: "pending" },
+      "0x4": { outcome: "dropped", reason: "bundler status rejected" },
     };
     const readOutcome = vi.fn(async (h: string) => outcomes[h]);
-    const onUpdate = vi.fn(async () => undefined);
 
     const out = await settleAnchoringIntents({
-      store, readOutcome, onUpdate, now: 100_000, minAgeMs: 60_000, batchSize: 50,
+      store, readOutcome, now: 100_000, minAgeMs: 60_000, batchSize: 50,
     });
 
     expect(store.listAnchoringOlderThan).toHaveBeenCalledWith(40_000, 50);
-    expect(store.markSwept).toHaveBeenCalledWith(["ok", "rev", "pending", "nohash"], 100_000);
-    expect(out).toEqual({ scanned: 4, settled: 1, failed: 1 });
-    expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "ok", { state: "settled" });
-    expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "rev", { state: "failed", error: "bundler status rejected" });
-    expect(store.patchIntent).toHaveBeenCalledTimes(2);
-    expect(readOutcome).toHaveBeenCalledTimes(3);
-    expect(onUpdate).toHaveBeenCalledTimes(2);
+    expect(store.markSwept).toHaveBeenCalledWith(["ok", "rev", "pending", "dropped", "nohash"], 100_000);
+    expect(out).toEqual({ scanned: 5, settled: 1, failed: 1, requeued: 1 });
+    expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "ok", { state: "settled" }, { expectUserOpHash: "0x1" });
+    expect(store.patchIntent).toHaveBeenCalledWith(
+      "doc-1", "rev", { state: "failed", error: "bundler status reverted" }, { expectUserOpHash: "0x2" }
+    );
+    expect(store.patchIntent).toHaveBeenCalledWith(
+      "doc-1", "dropped", { state: "admitted", userOpHash: null, error: null }, { expectUserOpHash: "0x4" }
+    );
+    expect(store.patchIntent).toHaveBeenCalledTimes(3);
+    expect(readOutcome).toHaveBeenCalledTimes(4);
+  });
+
+  it("counts nothing for a row another send took over since the read", async () => {
+    const store = {
+      listAnchoringOlderThan: vi.fn().mockResolvedValue([anchoring("moved", "0x1", 0)]),
+      patchIntent: vi.fn(async () => null),
+      markSwept: vi.fn(async () => undefined),
+    };
+    const out = await settleAnchoringIntents({
+      store,
+      readOutcome: vi.fn(async () => ({ outcome: "success" as const, transactionHash: "0xtx" })),
+      now: 100_000, minAgeMs: 60_000, batchSize: 50,
+    });
+    expect(out).toEqual({ scanned: 1, settled: 0, failed: 0, requeued: 0 });
   });
 
   it("does nothing when no intent is old enough", async () => {
     const store = { listAnchoringOlderThan: vi.fn().mockResolvedValue([]), patchIntent: vi.fn(), markSwept: vi.fn() };
     const out = await settleAnchoringIntents({
-      store, readOutcome: vi.fn(), onUpdate: vi.fn(), now: 1, minAgeMs: 1, batchSize: 1,
+      store, readOutcome: vi.fn(), now: 1, minAgeMs: 1, batchSize: 1,
     });
-    expect(out).toEqual({ scanned: 0, settled: 0, failed: 0 });
+    expect(out).toEqual({ scanned: 0, settled: 0, failed: 0, requeued: 0 });
     expect(store.patchIntent).not.toHaveBeenCalled();
   });
 });

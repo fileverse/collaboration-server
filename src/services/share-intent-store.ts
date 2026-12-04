@@ -56,6 +56,20 @@ export interface PatchShareIntentInput {
   error?: string | null;
 }
 
+export interface PatchShareIntentOptions {
+  /**
+   * Only move the intent if it still carries this user-operation hash: the
+   * receipt sweep's verdict is about the send it read, and a tab that re-sent
+   * the anchor meanwhile owns the row again.
+   */
+  expectUserOpHash?: string;
+}
+
+export interface ListShareIntentsOptions {
+  /** also return settled intents still within their retention (default: open and failed only) */
+  includeSettled?: boolean;
+}
+
 export class ShareIntentStore {
   /**
    * Insert one intent with the next seq for its document. Idempotent on the
@@ -115,20 +129,28 @@ export class ShareIntentStore {
   async patchIntent(
     documentId: string,
     intentId: string,
-    patch: PatchShareIntentInput
+    patch: PatchShareIntentInput,
+    opts: PatchShareIntentOptions = {}
   ): Promise<ShareIntentRecord | null> {
     const allowedFrom = (Object.keys(ALLOWED_TRANSITIONS) as ShareIntentState[]).filter(
       (from) => from === patch.state || canTransition(from, patch.state)
     );
+    const now = Date.now();
     const updated = await ShareIntentModel.findOneAndUpdate(
-      { _id: intentId, documentId, state: { $in: allowedFrom } },
+      {
+        _id: intentId,
+        documentId,
+        state: { $in: allowedFrom },
+        ...(opts.expectUserOpHash !== undefined ? { userOpHash: opts.expectUserOpHash } : {}),
+      },
       {
         $set: {
           state: patch.state,
-          updatedAt: Date.now(),
+          updatedAt: now,
           ...(patch.userOpHash !== undefined ? { userOpHash: patch.userOpHash } : {}),
           ...(patch.error !== undefined ? { error: patch.error } : {}),
           ...(patch.state === "admitted" ? { error: null } : {}), // Retry clears the last failure
+          ...(patch.state === "settled" ? { settledAt: new Date(now) } : {}), // starts the retention clock
         },
       },
       { new: true }
@@ -136,14 +158,24 @@ export class ShareIntentStore {
     if (updated) return toShareIntentRecord(updated as IShareIntent);
     const current = await ShareIntentModel.findOne({ _id: intentId, documentId }).lean();
     if (!current) return null;
+    if (opts.expectUserOpHash !== undefined && (current as IShareIntent).userOpHash !== opts.expectUserOpHash) {
+      // The row moved on to another send since the caller read it: not a conflict, just not ours.
+      return null;
+    }
     throw new ShareIntentConflictError(
       `cannot move intent from ${(current as IShareIntent).state} to ${patch.state}`
     );
   }
 
-  /** The document's intents in seq order, optionally only those after `sinceSeq`. */
-  async listIntents(documentId: string, sinceSeq = 0): Promise<ShareIntentRecord[]> {
-    const rows = await ShareIntentModel.find({ documentId, seq: { $gt: sinceSeq } })
+  /**
+   * The document's open and failed intents in seq order; with `includeSettled`,
+   * the settled ones still within their retention too.
+   */
+  async listIntents(documentId: string, opts: ListShareIntentsOptions = {}): Promise<ShareIntentRecord[]> {
+    const rows = await ShareIntentModel.find({
+      documentId,
+      ...(opts.includeSettled ? {} : { state: { $ne: "settled" } }),
+    })
       .sort({ seq: 1 })
       .lean();
     return (rows as IShareIntent[]).map(toShareIntentRecord);

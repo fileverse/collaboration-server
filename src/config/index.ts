@@ -69,5 +69,6 @@ export const config: ServerConfig = {
     receiptMinAgeMs: positiveInt(process.env.SHARE_INTENT_RECEIPT_MIN_AGE_MS, 60000),
     batchSize: positiveInt(process.env.SHARE_INTENT_RECEIPT_BATCH, 100),
     bundlerTimeoutMs: positiveInt(process.env.SHARE_INTENT_BUNDLER_TIMEOUT_MS, 10000),
+    settledTtlSeconds: positiveInt(process.env.SHARE_INTENT_SETTLED_TTL_SECONDS, 7 * 24 * 60 * 60),
   },
 };
