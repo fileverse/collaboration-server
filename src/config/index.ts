@@ -2,6 +2,12 @@ import { ServerConfig } from "../types/index";
 import dotenv from "dotenv";
 dotenv.config();
 
+// A malformed value falls back instead of becoming NaN and silently disabling a feature.
+const positiveInt = (raw: string | undefined, fallback: number): number => {
+  const n = parseInt(raw ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
 export const config: ServerConfig = {
   port: parseInt(process.env.PORT || "5001"),
   host: process.env.HOST || "0.0.0.0",
@@ -56,5 +62,13 @@ export const config: ServerConfig = {
   },
   wireFormat: {
     target: process.env.WIRE_FORMAT_TARGET === "xchacha" ? "xchacha" : "ecies",
+  },
+  bundlerRpcUrl: process.env.BUNDLER_RPC_URL || undefined,
+  shareIntents: {
+    receiptInterval: process.env.SHARE_INTENT_RECEIPT_INTERVAL || "20 seconds",
+    receiptMinAgeMs: positiveInt(process.env.SHARE_INTENT_RECEIPT_MIN_AGE_MS, 60000),
+    batchSize: positiveInt(process.env.SHARE_INTENT_RECEIPT_BATCH, 100),
+    bundlerTimeoutMs: positiveInt(process.env.SHARE_INTENT_BUNDLER_TIMEOUT_MS, 10000),
+    settledTtlSeconds: positiveInt(process.env.SHARE_INTENT_SETTLED_TTL_SECONDS, 7 * 24 * 60 * 60),
   },
 };

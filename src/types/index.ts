@@ -354,6 +354,22 @@ export interface ServerToClientEvents {
   "/document/wire_format": (data: WireFormatPayload) => void;
 }
 
+// Wire shape of a share intent, as the routes return it.
+export interface ShareIntentRecord {
+  id: string;
+  documentId: string;
+  seq: number;
+  kind: "add" | "roleUp" | "attachGroup" | "widenAudience" | "workspaceOn";
+  delta: string;
+  baseGateHash: string | null;
+  state: "queued" | "admitted" | "anchoring" | "settled" | "failed";
+  /** the ERC-4337 user-operation hash the device got from the bundler on send */
+  userOpHash: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface InterServerEvents {
   ping: () => void;
 }
@@ -451,5 +467,18 @@ export interface ServerConfig {
   };
   wireFormat: {
     target: WireFormat;
+  };
+  /** ERC-4337 bundler JSON-RPC URL (with its key) the receipt sweep asks; unset disables the sweep */
+  bundlerRpcUrl?: string;
+  shareIntents: {
+    /** Agenda interval of the receipt sweep */
+    receiptInterval: string;
+    /** an anchoring intent younger than this is left to its executor */
+    receiptMinAgeMs: number;
+    batchSize: number;
+    /** per bundler read */
+    bundlerTimeoutMs: number;
+    /** how long a settled intent stays listed before Mongo expires it */
+    settledTtlSeconds: number;
   };
 }
