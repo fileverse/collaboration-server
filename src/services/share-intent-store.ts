@@ -11,17 +11,21 @@ export const shareIntentCounterId = (documentId: string): string => `${documentI
 // a stale tab must not move a settled intent back, and a settled or failed
 // intent only leaves `failed` through Retry (failed → admitted).
 const ALLOWED_TRANSITIONS: Record<ShareIntentState, readonly ShareIntentState[]> = {
-  queued: ["admitted", "failed"],
+  // → superseded (P3): a later open intent undid this one (add X then remove X);
+  // the executor closes both without an anchor. Only an intent nothing was sent
+  // for can be superseded.
+  queued: ["admitted", "failed", "superseded"],
   // admitted → settled: the device finished without a publish it could report
   // a hash for (nothing was left to anchor); taken on the device's word, as
   // today's blocking path is.
-  admitted: ["anchoring", "settled", "failed"],
+  admitted: ["anchoring", "settled", "failed", "superseded"],
   // anchoring → anchored: the worker saw the receipt and the row owes a gate
   // call (P2). The device's tab, when alive, makes that call itself and moves
   // straight to settled.
   anchoring: ["anchored", "settled", "failed", "admitted"],
   anchored: ["settled", "failed"],
   settled: [],
+  superseded: [],
   // failed → settled: the device made the change another way (P2: a cut the
   // executor refused ran on the panel's blocking path), so the row is closed.
   failed: ["admitted", "settled"],
@@ -173,7 +177,7 @@ export class ShareIntentStore {
           // failed: the next run stages its own, at the epoch it lands on.
           ...(patch.state === "admitted" ? { error: null, postAnchor: null, postAnchorAttempts: 0 } : {}),
           ...(patch.postAnchor !== undefined ? { postAnchor: patch.postAnchor } : {}),
-          ...(patch.state === "settled" ? { settledAt: new Date(now) } : {}), // starts the retention clock
+          ...(patch.state === "settled" || patch.state === "superseded" ? { settledAt: new Date(now) } : {}), // starts the retention clock
         },
       },
       { new: true }
@@ -197,7 +201,7 @@ export class ShareIntentStore {
   async listIntents(documentId: string, opts: ListShareIntentsOptions = {}): Promise<ShareIntentRecord[]> {
     const rows = await ShareIntentModel.find({
       documentId,
-      ...(opts.includeSettled ? {} : { state: { $ne: "settled" } }),
+      ...(opts.includeSettled ? {} : { state: { $nin: ["settled", "superseded"] } }),
     })
       .sort({ seq: 1 })
       .lean();

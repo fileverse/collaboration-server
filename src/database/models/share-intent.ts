@@ -22,7 +22,9 @@ export const SHARE_INTENT_KINDS = [
 export type ShareIntentKind = (typeof SHARE_INTENT_KINDS)[number];
 
 // `anchored` (P2): the receipt landed and a post-anchor gate call is still owed.
-export const SHARE_INTENT_STATES = ["queued", "admitted", "anchoring", "anchored", "settled", "failed"] as const;
+// `superseded` (P3): a later click undid this one before it anchored (add X then
+// remove X); closed by the executor without an anchor, retained like settled.
+export const SHARE_INTENT_STATES = ["queued", "admitted", "anchoring", "anchored", "settled", "failed", "superseded"] as const;
 export type ShareIntentState = (typeof SHARE_INTENT_STATES)[number];
 
 /**

@@ -371,7 +371,7 @@ export interface ShareIntentRecord {
     | "narrowAudience";
   delta: string;
   baseGateHash: string | null;
-  state: "queued" | "admitted" | "anchoring" | "anchored" | "settled" | "failed";
+  state: "queued" | "admitted" | "anchoring" | "anchored" | "settled" | "failed" | "superseded";
   /** the ERC-4337 user-operation hash the device got from the bundler on send */
   userOpHash: string | null;
   error: string | null;

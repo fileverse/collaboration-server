@@ -173,7 +173,7 @@ describe("ShareIntentStore", () => {
     const chain = { sort: vi.fn().mockReturnThis(), lean: vi.fn().mockResolvedValue([row({ state: "queued" })]) };
     find.mockReturnValue(chain);
     const out = await store.listIntents("doc-1");
-    expect(find).toHaveBeenCalledWith({ documentId: "doc-1", state: { $ne: "settled" } });
+    expect(find).toHaveBeenCalledWith({ documentId: "doc-1", state: { $nin: ["settled", "superseded"] } });
     expect(chain.sort).toHaveBeenCalledWith({ seq: 1 });
     expect(out[0].id).toBe("i-1");
 

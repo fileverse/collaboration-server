@@ -265,5 +265,9 @@ describe("intent state machine", () => {
     expect(canTransition("settled", "admitted")).toBe(false);
     expect(canTransition("settled", "failed")).toBe(false);
     expect(canTransition("queued", "settled")).toBe(false);
+    expect(canTransition("queued", "superseded")).toBe(true); // a later click undid it (P3)
+    expect(canTransition("admitted", "superseded")).toBe(true);
+    expect(canTransition("anchoring", "superseded")).toBe(false); // a send is out
+    expect(canTransition("superseded", "admitted")).toBe(false);
   });
 });
