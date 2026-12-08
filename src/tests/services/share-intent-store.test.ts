@@ -58,7 +58,9 @@ describe("ShareIntentStore", () => {
       expect(out?.state).toBe("settled");
       const [filter, update] = findOneAndUpdate.mock.calls[0];
       expect(filter).toEqual({
-        _id: "i-1", documentId: "doc-1", state: { $in: ["admitted", "anchoring", "anchored", "settled", "failed"] },
+        _id: "i-1",
+        documentId: "doc-1",
+        state: { $in: ["admitted", "anchoring", "anchored", "settled", "failed"] },
       });
       expect(update.$set.state).toBe("settled");
       expect(typeof update.$set.updatedAt).toBe("number");
@@ -69,12 +71,17 @@ describe("ShareIntentStore", () => {
       findOneAndUpdate.mockReturnValue(lean(row({ state: "settled" })));
       await store.patchIntent("doc-1", "i-1", { state: "settled" }, { expectUserOpHash: "0xop" });
       expect(findOneAndUpdate.mock.calls[0][0]).toEqual({
-        _id: "i-1", documentId: "doc-1", state: { $in: ["admitted", "anchoring", "anchored", "settled", "failed"] }, userOpHash: "0xop",
+        _id: "i-1",
+        documentId: "doc-1",
+        state: { $in: ["admitted", "anchoring", "anchored", "settled", "failed"] },
+        userOpHash: "0xop",
       });
 
       findOneAndUpdate.mockReturnValue(lean(null));
       findOne.mockReturnValueOnce(lean(row({ state: "anchoring", userOpHash: "0xresent" })));
-      expect(await store.patchIntent("doc-1", "i-1", { state: "settled" }, { expectUserOpHash: "0xop" })).toBeNull();
+      expect(
+        await store.patchIntent("doc-1", "i-1", { state: "settled" }, { expectUserOpHash: "0xop" })
+      ).toBeNull();
     });
 
     it("refuses a move the table forbids with a conflict, and reports a missing intent as null", async () => {
@@ -90,15 +97,37 @@ describe("ShareIntentStore", () => {
     it("clears the last error and the staged post-anchor calls on Retry, and carries the hash on anchoring", async () => {
       findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted" })));
       await store.patchIntent("doc-1", "i-1", { state: "admitted" });
-      expect(findOneAndUpdate.mock.calls[0][1].$set).toMatchObject({ error: null, postAnchor: null, postAnchorAttempts: 0 });
+      expect(findOneAndUpdate.mock.calls[0][1].$set).toMatchObject({
+        error: null,
+        postAnchor: null,
+        postAnchorAttempts: 0,
+      });
       findOneAndUpdate.mockReturnValue(lean(row({ state: "anchoring", userOpHash: "0xnew" })));
       await store.patchIntent("doc-1", "i-1", { state: "anchoring", userOpHash: "0xnew" });
       expect(findOneAndUpdate.mock.calls[1][1].$set.userOpHash).toBe("0xnew");
     });
 
+    it("drops the staged post-anchor calls on every final state, so the tokens never outlive the row", async () => {
+      for (const state of ["settled", "failed", "superseded"] as const) {
+        findOneAndUpdate.mockReturnValueOnce(lean(row({ state })));
+        await store.patchIntent("doc-1", "i-1", { state });
+        expect(findOneAndUpdate.mock.calls.at(-1)![1].$set).toMatchObject({ postAnchor: null });
+      }
+    });
+
     it("stages the post-anchor calls the device sends before its anchor", async () => {
       const postAnchor = {
-        calls: [{ kind: "revoke" as const, docId: "d", idHash: "h", epoch: 2, addToDenylist: true, ownerUcan: "o", identityUcan: "i" }],
+        calls: [
+          {
+            kind: "revoke" as const,
+            docId: "d",
+            idHash: "h",
+            epoch: 2,
+            addToDenylist: true,
+            ownerUcan: "o",
+            identityUcan: "i",
+          },
+        ],
       };
       findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted", postAnchor })));
       await store.patchIntent("doc-1", "i-1", { state: "admitted", postAnchor });
@@ -110,7 +139,11 @@ describe("ShareIntentStore", () => {
     const chain = {
       sort: vi.fn().mockReturnThis(),
       limit: vi.fn().mockReturnThis(),
-      lean: vi.fn().mockResolvedValue([row({ state: "anchored", postAnchor: { calls: [] }, postAnchorAttempts: 2 })]),
+      lean: vi
+        .fn()
+        .mockResolvedValue([
+          row({ state: "anchored", postAnchor: { calls: [] }, postAnchorAttempts: 2 }),
+        ]),
     };
     find.mockReturnValue(chain);
     const out = await store.listAnchoredOlderThan(40, 10);
@@ -140,10 +173,17 @@ describe("ShareIntentStore", () => {
       findById.mockReturnValue(lean(null));
       counterFindOneAndUpdate.mockResolvedValue({ seq: 7 });
       const out = await store.createIntent({
-        id: "i-1", documentId: "doc-1", kind: "add", delta: "sealed", baseGateHash: null, state: "queued",
+        id: "i-1",
+        documentId: "doc-1",
+        kind: "add",
+        delta: "sealed",
+        baseGateHash: null,
+        state: "queued",
       });
       expect(counterFindOneAndUpdate).toHaveBeenCalledWith(
-        { _id: "doc-1::share-intent" }, { $inc: { seq: 1 } }, { new: true, upsert: true }
+        { _id: "doc-1::share-intent" },
+        { $inc: { seq: 1 } },
+        { new: true, upsert: true }
       );
       expect(out.created).toBe(true);
       expect(out.intent.seq).toBe(7);
@@ -151,29 +191,49 @@ describe("ShareIntentStore", () => {
     });
 
     it("serves the winner of an insert race on the same document, and conflicts across documents", async () => {
-      findById.mockReturnValueOnce(lean(null)).mockReturnValueOnce(lean(row({ documentId: "doc-1" })));
+      findById
+        .mockReturnValueOnce(lean(null))
+        .mockReturnValueOnce(lean(row({ documentId: "doc-1" })));
       counterFindOneAndUpdate.mockResolvedValue({ seq: 2 });
       save.mockRejectedValueOnce({ code: 11000 });
       const out = await store.createIntent({
-        id: "i-1", documentId: "doc-1", kind: "add", delta: "sealed", baseGateHash: null, state: "queued",
+        id: "i-1",
+        documentId: "doc-1",
+        kind: "add",
+        delta: "sealed",
+        baseGateHash: null,
+        state: "queued",
       });
       expect(out.created).toBe(false);
 
-      findById.mockReturnValueOnce(lean(null)).mockReturnValueOnce(lean(row({ documentId: "doc-other" })));
+      findById
+        .mockReturnValueOnce(lean(null))
+        .mockReturnValueOnce(lean(row({ documentId: "doc-other" })));
       save.mockRejectedValueOnce({ code: 11000 });
       await expect(
         store.createIntent({
-          id: "i-1", documentId: "doc-1", kind: "add", delta: "sealed", baseGateHash: null, state: "queued",
+          id: "i-1",
+          documentId: "doc-1",
+          kind: "add",
+          delta: "sealed",
+          baseGateHash: null,
+          state: "queued",
         })
       ).rejects.toBeInstanceOf(ShareIntentConflictError);
     });
   });
 
   it("lists open and failed intents by default and settled ones only on request", async () => {
-    const chain = { sort: vi.fn().mockReturnThis(), lean: vi.fn().mockResolvedValue([row({ state: "queued" })]) };
+    const chain = {
+      sort: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue([row({ state: "queued" })]),
+    };
     find.mockReturnValue(chain);
     const out = await store.listIntents("doc-1");
-    expect(find).toHaveBeenCalledWith({ documentId: "doc-1", state: { $nin: ["settled", "superseded"] } });
+    expect(find).toHaveBeenCalledWith({
+      documentId: "doc-1",
+      state: { $nin: ["settled", "superseded"] },
+    });
     expect(chain.sort).toHaveBeenCalledWith({ seq: 1 });
     expect(out[0].id).toBe("i-1");
 
@@ -184,7 +244,10 @@ describe("ShareIntentStore", () => {
   it("markSwept stamps the given intents and skips an empty list", async () => {
     updateMany.mockResolvedValue({});
     await store.markSwept(["a", "b"], 42);
-    expect(updateMany).toHaveBeenCalledWith({ _id: { $in: ["a", "b"] } }, { $set: { sweptAt: 42 } });
+    expect(updateMany).toHaveBeenCalledWith(
+      { _id: { $in: ["a", "b"] } },
+      { $set: { sweptAt: 42 } }
+    );
     await store.markSwept([], 42);
     expect(updateMany).toHaveBeenCalledTimes(1);
   });

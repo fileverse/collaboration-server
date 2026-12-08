@@ -1,5 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
-import { runPostAnchor, settleAnchoredIntents, settleAnchoringIntents } from "../../services/share-intent-receipts";
+import {
+  runPostAnchor,
+  settleAnchoredIntents,
+  settleAnchoringIntents,
+} from "../../services/share-intent-receipts";
 import { canTransition, type ShareIntentWorkerRow } from "../../services/share-intent-store";
 import type { UserOperationOutcome } from "../../utils/bundler";
 import type { GateCallOutcome } from "../../utils/gate";
@@ -26,7 +30,13 @@ const anchoring = (
   ...over,
 });
 
-const revokeCall = (over: Partial<ShareIntentWorkerRow["postAnchor"] extends infer _ ? { addToDenylist: boolean; epoch: number } : never> = {}) => ({
+const revokeCall = (
+  over: Partial<
+    ShareIntentWorkerRow["postAnchor"] extends infer _
+      ? { addToDenylist: boolean; epoch: number }
+      : never
+  > = {}
+) => ({
   kind: "revoke" as const,
   docId: "doc-1",
   idHash: "h1",
@@ -43,14 +53,19 @@ const withGate = { callGate: gateOk, maxAttempts: 10 };
 describe("settleAnchoringIntents", () => {
   it("settles included ops, fails reverted ones, requeues dropped sends, leaves pending ones, and conditions every write on the hash it read", async () => {
     const store = {
-      listAnchoringOlderThan: vi.fn().mockResolvedValue([
-        anchoring("ok", "0x1", 0),
-        anchoring("rev", "0x2", 0),
-        anchoring("pending", "0x3", 0),
-        anchoring("dropped", "0x4", 0),
-        anchoring("nohash", null, 0),
-      ]),
-      patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({ ...anchoring(id, "0x", 0), ...patch })),
+      listAnchoringOlderThan: vi
+        .fn()
+        .mockResolvedValue([
+          anchoring("ok", "0x1", 0),
+          anchoring("rev", "0x2", 0),
+          anchoring("pending", "0x3", 0),
+          anchoring("dropped", "0x4", 0),
+          anchoring("nohash", null, 0),
+        ]),
+      patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({
+        ...anchoring(id, "0x", 0),
+        ...patch,
+      })),
       markSwept: vi.fn(async () => undefined),
       recordPostAnchorAttempt: vi.fn(),
     };
@@ -63,18 +78,37 @@ describe("settleAnchoringIntents", () => {
     const readOutcome = vi.fn(async (h: string) => outcomes[h]);
 
     const out = await settleAnchoringIntents({
-      store, readOutcome, ...withGate, now: 100_000, minAgeMs: 60_000, batchSize: 50,
+      store,
+      readOutcome,
+      ...withGate,
+      now: 100_000,
+      minAgeMs: 60_000,
+      batchSize: 50,
     });
 
     expect(store.listAnchoringOlderThan).toHaveBeenCalledWith(40_000, 50);
-    expect(store.markSwept).toHaveBeenCalledWith(["ok", "rev", "pending", "dropped", "nohash"], 100_000);
+    expect(store.markSwept).toHaveBeenCalledWith(
+      ["ok", "rev", "pending", "dropped", "nohash"],
+      100_000
+    );
     expect(out).toEqual({ scanned: 5, settled: 1, anchored: 0, failed: 1, requeued: 1 });
-    expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "ok", { state: "settled" }, { expectUserOpHash: "0x1" });
     expect(store.patchIntent).toHaveBeenCalledWith(
-      "doc-1", "rev", { state: "failed", error: "bundler status reverted" }, { expectUserOpHash: "0x2" }
+      "doc-1",
+      "ok",
+      { state: "settled" },
+      { expectUserOpHash: "0x1" }
     );
     expect(store.patchIntent).toHaveBeenCalledWith(
-      "doc-1", "dropped", { state: "admitted", userOpHash: null, error: null }, { expectUserOpHash: "0x4" }
+      "doc-1",
+      "rev",
+      { state: "failed", error: "bundler status reverted" },
+      { expectUserOpHash: "0x2" }
+    );
+    expect(store.patchIntent).toHaveBeenCalledWith(
+      "doc-1",
+      "dropped",
+      { state: "admitted", userOpHash: null, error: null },
+      { expectUserOpHash: "0x4" }
     );
     expect(store.patchIntent).toHaveBeenCalledTimes(3);
     expect(readOutcome).toHaveBeenCalledTimes(4);
@@ -92,7 +126,9 @@ describe("settleAnchoringIntents", () => {
       store,
       readOutcome: vi.fn(async () => ({ outcome: "success" as const, transactionHash: "0xtx" })),
       ...withGate,
-      now: 100_000, minAgeMs: 60_000, batchSize: 50,
+      now: 100_000,
+      minAgeMs: 60_000,
+      batchSize: 50,
     });
     expect(out).toEqual({ scanned: 1, settled: 0, anchored: 0, failed: 0, requeued: 0 });
   });
@@ -105,14 +141,22 @@ describe("settleAnchoringIntents", () => {
       recordPostAnchorAttempt: vi.fn(),
     };
     const out = await settleAnchoringIntents({
-      store, readOutcome: vi.fn(), ...withGate, now: 1, minAgeMs: 1, batchSize: 1,
+      store,
+      readOutcome: vi.fn(),
+      ...withGate,
+      now: 1,
+      minAgeMs: 1,
+      batchSize: 1,
     });
     expect(out).toEqual({ scanned: 0, settled: 0, anchored: 0, failed: 0, requeued: 0 });
     expect(store.patchIntent).not.toHaveBeenCalled();
   });
 
   it("moves an included anchor that owes a gate call to anchored, makes the call with the staged tokens, then settles", async () => {
-    const row = anchoring("cut", "0x1", 0, { kind: "remove", postAnchor: { calls: [revokeCall()] } });
+    const row = anchoring("cut", "0x1", 0, {
+      kind: "remove",
+      postAnchor: { calls: [revokeCall()] },
+    });
     const store = {
       listAnchoringOlderThan: vi.fn().mockResolvedValue([row]),
       patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({ ...row, ...patch })),
@@ -125,16 +169,26 @@ describe("settleAnchoringIntents", () => {
       readOutcome: vi.fn(async () => ({ outcome: "success" as const, transactionHash: "0xtx" })),
       callGate,
       maxAttempts: 10,
-      now: 100_000, minAgeMs: 60_000, batchSize: 50,
+      now: 100_000,
+      minAgeMs: 60_000,
+      batchSize: 50,
     });
     expect(out).toEqual({ scanned: 1, settled: 1, anchored: 0, failed: 0, requeued: 0 });
-    expect(store.patchIntent.mock.calls[0]).toEqual(["doc-1", "cut", { state: "anchored" }, { expectUserOpHash: "0x1" }]);
+    expect(store.patchIntent.mock.calls[0]).toEqual([
+      "doc-1",
+      "cut",
+      { state: "anchored" },
+      { expectUserOpHash: "0x1" },
+    ]);
     expect(callGate).toHaveBeenCalledWith(revokeCall());
     expect(store.patchIntent.mock.calls[1]).toEqual(["doc-1", "cut", { state: "settled" }]);
   });
 
   it("leaves a row anchored on a transient gate error and counts the attempt", async () => {
-    const row = anchoring("cut", "0x1", 0, { kind: "remove", postAnchor: { calls: [revokeCall()] } });
+    const row = anchoring("cut", "0x1", 0, {
+      kind: "remove",
+      postAnchor: { calls: [revokeCall()] },
+    });
     const store = {
       listAnchoringOlderThan: vi.fn().mockResolvedValue([row]),
       patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({ ...row, ...patch })),
@@ -144,12 +198,23 @@ describe("settleAnchoringIntents", () => {
     const out = await settleAnchoringIntents({
       store,
       readOutcome: vi.fn(async () => ({ outcome: "success" as const, transactionHash: "0xtx" })),
-      callGate: vi.fn(async (): Promise<GateCallOutcome> => ({ outcome: "unavailable", reason: "gate /revoke HTTP 503" })),
+      callGate: vi.fn(
+        async (): Promise<GateCallOutcome> => ({
+          outcome: "unavailable",
+          reason: "gate /revoke HTTP 503",
+        })
+      ),
       maxAttempts: 10,
-      now: 100_000, minAgeMs: 60_000, batchSize: 50,
+      now: 100_000,
+      minAgeMs: 60_000,
+      batchSize: 50,
     });
     expect(out).toEqual({ scanned: 1, settled: 0, anchored: 1, failed: 0, requeued: 0 });
-    expect(store.recordPostAnchorAttempt).toHaveBeenCalledWith("doc-1", "cut", "gate /revoke HTTP 503");
+    expect(store.recordPostAnchorAttempt).toHaveBeenCalledWith(
+      "doc-1",
+      "cut",
+      "gate /revoke HTTP 503"
+    );
     expect(store.patchIntent).toHaveBeenCalledTimes(1); // only the anchored move
   });
 });
@@ -165,7 +230,9 @@ describe("runPostAnchor", () => {
   it("fails a denylisting revoke whose epoch the gate already passed, so the panel's Retry re-anchors it", async () => {
     const store = makeStore();
     const out = await runPostAnchor(row([revokeCall()]), {
-      store, callGate: vi.fn(async () => ({ outcome: "stale-epoch" as const })), maxAttempts: 10,
+      store,
+      callGate: vi.fn(async () => ({ outcome: "stale-epoch" as const })),
+      maxAttempts: 10,
     });
     expect(out).toBe("failed");
     expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "cut", {
@@ -177,7 +244,9 @@ describe("runPostAnchor", () => {
   it("treats a stale epoch as done for a mechanical epoch bump", async () => {
     const store = makeStore();
     const out = await runPostAnchor(row([revokeCall({ addToDenylist: false })]), {
-      store, callGate: vi.fn(async () => ({ outcome: "stale-epoch" as const })), maxAttempts: 10,
+      store,
+      callGate: vi.fn(async () => ({ outcome: "stale-epoch" as const })),
+      maxAttempts: 10,
     });
     expect(out).toBe("settled");
     expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "cut", { state: "settled" });
@@ -187,24 +256,45 @@ describe("runPostAnchor", () => {
     let store = makeStore();
     expect(
       await runPostAnchor(row([revokeCall()]), {
-        store, callGate: vi.fn(async () => ({ outcome: "rejected" as const, reason: "gate /revoke HTTP 403 NOT_DOC_OWNER" })), maxAttempts: 10,
+        store,
+        callGate: vi.fn(async () => ({
+          outcome: "rejected" as const,
+          reason: "gate /revoke HTTP 403 NOT_DOC_OWNER",
+        })),
+        maxAttempts: 10,
       })
     ).toBe("failed");
     expect(store.recordPostAnchorAttempt).not.toHaveBeenCalled();
-    expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "cut", { state: "failed", error: "gate /revoke HTTP 403 NOT_DOC_OWNER" });
+    expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "cut", {
+      state: "failed",
+      error: "gate /revoke HTTP 403 NOT_DOC_OWNER",
+    });
 
     store = makeStore(10);
     expect(
       await runPostAnchor(row([revokeCall()]), {
-        store, callGate: vi.fn(async () => ({ outcome: "unavailable" as const, reason: "gate unreachable" })), maxAttempts: 10,
+        store,
+        callGate: vi.fn(async () => ({
+          outcome: "unavailable" as const,
+          reason: "gate unreachable",
+        })),
+        maxAttempts: 10,
       })
     ).toBe("failed");
-    expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "cut", { state: "failed", error: "gate unreachable" });
+    expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "cut", {
+      state: "failed",
+      error: "gate unreachable",
+    });
 
     store = makeStore(3);
     expect(
       await runPostAnchor(row([revokeCall()]), {
-        store, callGate: vi.fn(async () => ({ outcome: "unavailable" as const, reason: "gate unreachable" })), maxAttempts: 10,
+        store,
+        callGate: vi.fn(async () => ({
+          outcome: "unavailable" as const,
+          reason: "gate unreachable",
+        })),
+        maxAttempts: 10,
       })
     ).toBe("retry");
     expect(store.patchIntent).not.toHaveBeenCalled();
@@ -214,33 +304,89 @@ describe("runPostAnchor", () => {
     const store = makeStore(null);
     expect(
       await runPostAnchor(row([revokeCall()]), {
-        store, callGate: vi.fn(async () => ({ outcome: "unavailable" as const, reason: "x" })), maxAttempts: 10,
+        store,
+        callGate: vi.fn(async () => ({ outcome: "unavailable" as const, reason: "x" })),
+        maxAttempts: 10,
       })
     ).toBe("gone");
     store.patchIntent.mockResolvedValue(null as never);
     expect(
-      await runPostAnchor(row([revokeCall()]), { store, callGate: vi.fn(async () => ({ outcome: "ok" as const })), maxAttempts: 10 })
+      await runPostAnchor(row([revokeCall()]), {
+        store,
+        callGate: vi.fn(async () => ({ outcome: "ok" as const })),
+        maxAttempts: 10,
+      })
     ).toBe("gone");
   });
 });
 
 describe("settleAnchoredIntents", () => {
+  it("waits out a row's backoff before asking the gate again: the wait doubles per failed attempt up to the cap", async () => {
+    const { postAnchorBackoffMs } = await import("../../services/share-intent-receipts");
+    expect([0, 1, 2, 3, 6, 7].map((n) => postAnchorBackoffMs(n, 60_000, 3_600_000))).toEqual([
+      60_000, 120_000, 240_000, 480_000, 3_600_000, 3_600_000,
+    ]);
+    const due = anchoring("due", "0x1", 100_000 - 500_000, {
+      state: "anchored",
+      postAnchor: { calls: [revokeCall()] },
+      postAnchorAttempts: 3,
+    });
+    const notYet = anchoring("wait", "0x2", 100_000 - 70_000, {
+      state: "anchored",
+      postAnchor: { calls: [revokeCall()] },
+      postAnchorAttempts: 3,
+    });
+    const store = {
+      listAnchoredOlderThan: vi.fn().mockResolvedValue([due, notYet]),
+      patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({ ...due, ...patch })),
+      markSwept: vi.fn(async () => undefined),
+      recordPostAnchorAttempt: vi.fn(async () => 4),
+    };
+    const callGate = vi.fn(async (): Promise<GateCallOutcome> => ({ outcome: "ok" }));
+    const out = await settleAnchoredIntents({
+      store,
+      callGate,
+      maxAttempts: 12,
+      now: 100_000,
+      minAgeMs: 60_000,
+      maxBackoffMs: 3_600_000,
+      batchSize: 25,
+    });
+    expect(out).toEqual({ scanned: 1, settled: 1, retried: 0, failed: 0 });
+    expect(store.markSwept).toHaveBeenCalledWith(["due"], 100_000);
+    expect(callGate).toHaveBeenCalledTimes(1);
+  });
+
   it("runs the owed calls of rows left anchored and counts the outcomes", async () => {
     const rows = [
       anchoring("a", "0x1", 0, { state: "anchored", postAnchor: { calls: [revokeCall()] } }),
-      anchoring("b", "0x2", 0, { state: "anchored", postAnchor: { calls: [revokeCall({ epoch: 9 })] } }),
+      anchoring("b", "0x2", 0, {
+        state: "anchored",
+        postAnchor: { calls: [revokeCall({ epoch: 9 })] },
+      }),
     ];
     const store = {
       listAnchoredOlderThan: vi.fn().mockResolvedValue(rows),
-      patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({ ...rows[0], ...patch })),
+      patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({
+        ...rows[0],
+        ...patch,
+      })),
       markSwept: vi.fn(async () => undefined),
       recordPostAnchorAttempt: vi.fn(async () => 2),
     };
-    const callGate = vi.fn(async (call: { epoch: number }): Promise<GateCallOutcome> =>
-      call.epoch === 9 ? { outcome: "unavailable", reason: "gate /revoke HTTP 502" } : { outcome: "ok" }
+    const callGate = vi.fn(
+      async (call: { epoch: number }): Promise<GateCallOutcome> =>
+        call.epoch === 9
+          ? { outcome: "unavailable", reason: "gate /revoke HTTP 502" }
+          : { outcome: "ok" }
     );
     const out = await settleAnchoredIntents({
-      store, callGate, maxAttempts: 10, now: 100_000, minAgeMs: 60_000, batchSize: 50,
+      store,
+      callGate,
+      maxAttempts: 10,
+      now: 100_000,
+      minAgeMs: 60_000,
+      batchSize: 50,
     });
     expect(store.listAnchoredOlderThan).toHaveBeenCalledWith(40_000, 50);
     expect(store.markSwept).toHaveBeenCalledWith(["a", "b"], 100_000);

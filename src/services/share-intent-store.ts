@@ -1,5 +1,10 @@
 import { CounterModel, ShareIntentModel } from "../database/models";
-import type { IShareIntent, ShareIntentKind, ShareIntentPostAnchor, ShareIntentState } from "../database/models";
+import type {
+  IShareIntent,
+  ShareIntentKind,
+  ShareIntentPostAnchor,
+  ShareIntentState,
+} from "../database/models";
 import type { ShareIntentRecord } from "../types/index";
 import { logger } from "./logger";
 
@@ -34,10 +39,22 @@ const ALLOWED_TRANSITIONS: Record<ShareIntentState, readonly ShareIntentState[]>
 export const canTransition = (from: ShareIntentState, to: ShareIntentState): boolean =>
   ALLOWED_TRANSITIONS[from].includes(to);
 
-export const toShareIntentRecord = (row: Pick<
-  IShareIntent,
-  "_id" | "documentId" | "seq" | "kind" | "delta" | "baseGateHash" | "state" | "userOpHash" | "error" | "createdAt" | "updatedAt"
->): ShareIntentRecord => ({
+export const toShareIntentRecord = (
+  row: Pick<
+    IShareIntent,
+    | "_id"
+    | "documentId"
+    | "seq"
+    | "kind"
+    | "delta"
+    | "baseGateHash"
+    | "state"
+    | "userOpHash"
+    | "error"
+    | "createdAt"
+    | "updatedAt"
+  >
+): ShareIntentRecord => ({
   id: row._id,
   documentId: row.documentId,
   seq: row.seq,
@@ -99,7 +116,9 @@ export class ShareIntentStore {
    * Insert one intent with the next seq for its document. Idempotent on the
    * intent id: a replayed POST returns the stored row and `created:false`.
    */
-  async createIntent(input: CreateShareIntentInput): Promise<{ created: boolean; intent: ShareIntentRecord }> {
+  async createIntent(
+    input: CreateShareIntentInput
+  ): Promise<{ created: boolean; intent: ShareIntentRecord }> {
     const existing = await ShareIntentModel.findById(input.id).lean();
     if (existing) {
       if ((existing as IShareIntent).documentId !== input.documentId) {
@@ -175,9 +194,20 @@ export class ShareIntentStore {
           ...(patch.error !== undefined ? { error: patch.error } : {}),
           // Retry clears the last failure and the calls staged for the run that
           // failed: the next run stages its own, at the epoch it lands on.
-          ...(patch.state === "admitted" ? { error: null, postAnchor: null, postAnchorAttempts: 0 } : {}),
-          ...(patch.postAnchor !== undefined ? { postAnchor: patch.postAnchor } : {}),
-          ...(patch.state === "settled" || patch.state === "superseded" ? { settledAt: new Date(now) } : {}), // starts the retention clock
+          ...(patch.state === "admitted"
+            ? { error: null, postAnchor: null, postAnchorAttempts: 0 }
+            : {}),
+          // A final row owes the gate nothing: the staged tokens must not outlive it
+          // (a settled row keeps its retention, a failed one has none).
+          ...(patch.state === "settled" || patch.state === "failed" || patch.state === "superseded"
+            ? { postAnchor: null }
+            : {}),
+          ...(patch.postAnchor !== undefined && patch.state === "admitted"
+            ? { postAnchor: patch.postAnchor }
+            : {}),
+          ...(patch.state === "settled" || patch.state === "superseded"
+            ? { settledAt: new Date(now) }
+            : {}), // starts the retention clock
         },
       },
       { new: true }
@@ -185,7 +215,10 @@ export class ShareIntentStore {
     if (updated) return toShareIntentRecord(updated as IShareIntent);
     const current = await ShareIntentModel.findOne({ _id: intentId, documentId }).lean();
     if (!current) return null;
-    if (opts.expectUserOpHash !== undefined && (current as IShareIntent).userOpHash !== opts.expectUserOpHash) {
+    if (
+      opts.expectUserOpHash !== undefined &&
+      (current as IShareIntent).userOpHash !== opts.expectUserOpHash
+    ) {
       // The row moved on to another send since the caller read it: not a conflict, just not ours.
       return null;
     }
@@ -198,7 +231,10 @@ export class ShareIntentStore {
    * The document's open and failed intents in seq order; with `includeSettled`,
    * the settled ones still within their retention too.
    */
-  async listIntents(documentId: string, opts: ListShareIntentsOptions = {}): Promise<ShareIntentRecord[]> {
+  async listIntents(
+    documentId: string,
+    opts: ListShareIntentsOptions = {}
+  ): Promise<ShareIntentRecord[]> {
     const rows = await ShareIntentModel.find({
       documentId,
       ...(opts.includeSettled ? {} : { state: { $nin: ["settled", "superseded"] } }),
@@ -248,7 +284,11 @@ export class ShareIntentStore {
    * `anchored` for the next pass. Returns the attempts so far, or null when
    * the row is no longer anchored (the tab finished it meanwhile).
    */
-  async recordPostAnchorAttempt(documentId: string, intentId: string, error: string): Promise<number | null> {
+  async recordPostAnchorAttempt(
+    documentId: string,
+    intentId: string,
+    error: string
+  ): Promise<number | null> {
     const updated = await ShareIntentModel.findOneAndUpdate(
       { _id: intentId, documentId, state: "anchored" },
       { $inc: { postAnchorAttempts: 1 }, $set: { error, updatedAt: Date.now() } },

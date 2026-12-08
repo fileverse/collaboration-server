@@ -472,6 +472,8 @@ export interface ServerConfig {
   };
   agenda: {
     concurrency: number;
+    /** one run's hold on a job's lock, above the sweep's worst pass */
+    lockLifetimeMs: number;
   };
   webhook: {
     apiKey?: string;
@@ -493,6 +495,8 @@ export interface ServerConfig {
     gateTimeoutMs: number;
     /** transient gate failures a post-anchor call may hit before the intent fails */
     postAnchorMaxAttempts: number;
+    /** the longest wait between two post-anchor attempts on one row */
+    postAnchorMaxBackoffMs: number;
     /** how long a settled intent stays listed before Mongo expires it */
     settledTtlSeconds: number;
   };

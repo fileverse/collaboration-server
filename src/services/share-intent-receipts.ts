@@ -34,7 +34,10 @@ export type PostAnchorResult = "settled" | "retry" | "failed" | "gone";
  * current epoch and revokes there). For a mechanical epoch bump a stale
  * epoch means the bump already happened.
  */
-export const runPostAnchor = async (row: ShareIntentWorkerRow, deps: PostAnchorDeps): Promise<PostAnchorResult> => {
+export const runPostAnchor = async (
+  row: ShareIntentWorkerRow,
+  deps: PostAnchorDeps
+): Promise<PostAnchorResult> => {
   const calls = row.postAnchor?.calls ?? [];
   for (const call of calls) {
     const result = await deps.callGate(call);
@@ -49,7 +52,10 @@ export const runPostAnchor = async (row: ShareIntentWorkerRow, deps: PostAnchorD
       if (attempts === null) return "gone";
       if (attempts < deps.maxAttempts) return "retry";
     }
-    const failed = await deps.store.patchIntent(row.documentId, row.id, { state: "failed", error: reason });
+    const failed = await deps.store.patchIntent(row.documentId, row.id, {
+      state: "failed",
+      error: reason,
+    });
     return failed ? "failed" : "gone";
   }
   const settled = await deps.store.patchIntent(row.documentId, row.id, { state: "settled" });
@@ -57,14 +63,23 @@ export const runPostAnchor = async (row: ShareIntentWorkerRow, deps: PostAnchorD
 };
 
 export const settleAnchoringIntents = async (deps: {
-  store: Pick<ShareIntentStore, "listAnchoringOlderThan" | "patchIntent" | "markSwept" | "recordPostAnchorAttempt">;
+  store: Pick<
+    ShareIntentStore,
+    "listAnchoringOlderThan" | "patchIntent" | "markSwept" | "recordPostAnchorAttempt"
+  >;
   readOutcome: (userOpHash: string) => Promise<UserOperationOutcome>;
   callGate: PostAnchorDeps["callGate"];
   maxAttempts: number;
   now: number;
   minAgeMs: number;
   batchSize: number;
-}): Promise<{ scanned: number; settled: number; anchored: number; failed: number; requeued: number }> => {
+}): Promise<{
+  scanned: number;
+  settled: number;
+  anchored: number;
+  failed: number;
+  requeued: number;
+}> => {
   const { store, readOutcome, now, minAgeMs, batchSize } = deps;
   const candidates = await store.listAnchoringOlderThan(now - minAgeMs, batchSize);
   // Mark the pass first so a hung bundler read cannot pin these rows to the head of every pass.
@@ -92,7 +107,11 @@ export const settleAnchoringIntents = async (deps: {
     });
     if (!updated) continue;
     if (owesGate) {
-      const outcome = await runPostAnchor(intent, { store, callGate: deps.callGate, maxAttempts: deps.maxAttempts });
+      const outcome = await runPostAnchor(intent, {
+        store,
+        callGate: deps.callGate,
+        maxAttempts: deps.maxAttempts,
+      });
       if (outcome === "settled") settled++;
       else if (outcome === "failed") failed++;
       else if (outcome === "retry") anchored++;
@@ -104,19 +123,42 @@ export const settleAnchoringIntents = async (deps: {
 };
 
 /**
+ * How long a row waits after its n-th failed post-anchor attempt before the
+ * gate pass asks again: `minAgeMs` doubled per attempt, capped. A gate deploy
+ * or an incident of an hour or two is ridden out instead of spending the
+ * whole attempt budget in the first fifteen minutes.
+ */
+export const postAnchorBackoffMs = (
+  attempts: number,
+  minAgeMs: number,
+  maxBackoffMs: number
+): number => Math.min(minAgeMs * 2 ** Math.max(0, attempts), maxBackoffMs);
+
+/**
  * The gate pass (P2): rows left `anchored` for `minAgeMs`, least recently
- * asked first. The device's tab did not finish the call; this runs it.
+ * asked first. The device's tab did not finish the call; this runs it. A row
+ * that already failed attempts waits out its backoff before it is asked again.
  */
 export const settleAnchoredIntents = async (deps: {
-  store: Pick<ShareIntentStore, "listAnchoredOlderThan" | "patchIntent" | "markSwept" | "recordPostAnchorAttempt">;
+  store: Pick<
+    ShareIntentStore,
+    "listAnchoredOlderThan" | "patchIntent" | "markSwept" | "recordPostAnchorAttempt"
+  >;
   callGate: PostAnchorDeps["callGate"];
   maxAttempts: number;
   now: number;
   minAgeMs: number;
+  /** the longest wait between two attempts on one row */
+  maxBackoffMs?: number;
   batchSize: number;
 }): Promise<{ scanned: number; settled: number; retried: number; failed: number }> => {
   const { store, now, minAgeMs, batchSize } = deps;
-  const candidates = await store.listAnchoredOlderThan(now - minAgeMs, batchSize);
+  const maxBackoffMs = deps.maxBackoffMs ?? 60 * 60 * 1000;
+  const listed = await store.listAnchoredOlderThan(now - minAgeMs, batchSize);
+  const candidates = listed.filter(
+    (row) =>
+      now - row.updatedAt >= postAnchorBackoffMs(row.postAnchorAttempts, minAgeMs, maxBackoffMs)
+  );
   await store.markSwept(
     candidates.map((c) => c.id),
     now
@@ -125,7 +167,11 @@ export const settleAnchoredIntents = async (deps: {
   let retried = 0;
   let failed = 0;
   for (const row of candidates) {
-    const outcome = await runPostAnchor(row, { store, callGate: deps.callGate, maxAttempts: deps.maxAttempts });
+    const outcome = await runPostAnchor(row, {
+      store,
+      callGate: deps.callGate,
+      maxAttempts: deps.maxAttempts,
+    });
     if (outcome === "settled") settled++;
     else if (outcome === "failed") failed++;
     else if (outcome === "retry") retried++;

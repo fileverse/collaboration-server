@@ -52,7 +52,10 @@ async function setupJob(): Promise<boolean> {
         logger.info(
           `[${jobName}] scanned=${receipts.scanned} settled=${receipts.settled} anchored=${receipts.anchored} failed=${receipts.failed} requeued=${receipts.requeued}`
         );
-      const gate = await settleAnchoredIntents(common);
+      const gate = await settleAnchoredIntents({
+        ...common,
+        maxBackoffMs: config.shareIntents.postAnchorMaxBackoffMs,
+      });
       if (gate.scanned > 0)
         logger.info(
           `[${jobName}] gate scanned=${gate.scanned} settled=${gate.settled} retried=${gate.retried} failed=${gate.failed}`
