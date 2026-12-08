@@ -9,7 +9,7 @@ const counterFindOneAndUpdate = vi.fn();
 const save = vi.fn();
 
 vi.mock("../../config/index", () => ({
-  config: { shareIntents: { settledTtlSeconds: 1 } },
+  config: { shareIntents: { settledTtlSeconds: 1, leaseMs: 300_000 } },
 }));
 
 vi.mock("../../database/models", () => ({
@@ -26,7 +26,11 @@ vi.mock("../../database/models", () => ({
   CounterModel: { findOneAndUpdate: (...a: unknown[]) => counterFindOneAndUpdate(...a) },
 }));
 
-import { ShareIntentStore, ShareIntentConflictError } from "../../services/share-intent-store";
+import {
+  ShareIntentStore,
+  ShareIntentConflictError,
+  ShareIntentLeaseError,
+} from "../../services/share-intent-store";
 
 const lean = (value: unknown) => ({ lean: () => Promise.resolve(value) });
 const row = (over: Record<string, unknown> = {}) => ({
@@ -105,6 +109,66 @@ describe("ShareIntentStore", () => {
       findOneAndUpdate.mockReturnValue(lean(row({ state: "anchoring", userOpHash: "0xnew" })));
       await store.patchIntent("doc-1", "i-1", { state: "anchoring", userOpHash: "0xnew" });
       expect(findOneAndUpdate.mock.calls[1][1].$set.userOpHash).toBe("0xnew");
+    });
+
+    it("leases an admitted row to its holder: the filter lets a free, expired or own lease through, the write stamps the holder and expiry", async () => {
+      findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted" })));
+      const before = Date.now();
+      await store.patchIntent("doc-1", "i-1", { state: "admitted", holder: "tab-1" });
+      const [filter, update] = findOneAndUpdate.mock.calls[0];
+      expect(filter.$or).toEqual([
+        { leaseUntil: null },
+        { leaseUntil: { $lt: expect.any(Number) } },
+        { leaseHolder: "tab-1" },
+      ]);
+      expect(update.$set.leaseHolder).toBe("tab-1");
+      expect(update.$set.leaseUntil).toBeGreaterThanOrEqual(before + 1);
+    });
+
+    it("refuses another device's admit while the lease runs, as a lease conflict, and lets it through once the lease has run out", async () => {
+      findOneAndUpdate.mockReturnValue(lean(null));
+      findOne.mockReturnValueOnce(
+        lean(row({ state: "admitted", leaseHolder: "tab-1", leaseUntil: Date.now() + 60_000 }))
+      );
+      await expect(
+        store.patchIntent("doc-1", "i-1", { state: "admitted", holder: "tab-2" })
+      ).rejects.toBeInstanceOf(ShareIntentLeaseError);
+      findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted", leaseHolder: "tab-2" })));
+      const taken = await store.patchIntent("doc-1", "i-1", { state: "admitted", holder: "tab-2" });
+      expect(taken?.state).toBe("admitted");
+    });
+
+    it("clears the lease on the sweep's requeue (no holder) and on every final state", async () => {
+      findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted" })));
+      await store.patchIntent("doc-1", "i-1", { state: "admitted", userOpHash: null, error: null });
+      expect(findOneAndUpdate.mock.calls[0][0].$or).toBeUndefined();
+      expect(findOneAndUpdate.mock.calls[0][1].$set).toMatchObject({
+        leaseHolder: null,
+        leaseUntil: null,
+      });
+      for (const state of ["settled", "failed", "superseded"] as const) {
+        findOneAndUpdate.mockReturnValueOnce(lean(row({ state })));
+        await store.patchIntent("doc-1", "i-1", { state });
+        expect(findOneAndUpdate.mock.calls.at(-1)![1].$set).toMatchObject({
+          leaseHolder: null,
+          leaseUntil: null,
+        });
+      }
+    });
+
+    it("stores a rewritten delta on an admitted row without clearing the calls staged on it", async () => {
+      findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted", delta: "resealed" })));
+      await store.patchIntent("doc-1", "i-1", {
+        state: "admitted",
+        holder: "tab-1",
+        delta: "resealed",
+      });
+      const $set = findOneAndUpdate.mock.calls[0][1].$set;
+      expect($set.delta).toBe("resealed");
+      expect($set).not.toHaveProperty("postAnchor");
+      findOneAndUpdate.mockReturnValue(lean(row({ state: "settled" })));
+      await store.patchIntent("doc-1", "i-1", { state: "settled", delta: "resealed" });
+      expect(findOneAndUpdate.mock.calls[1][1].$set).not.toHaveProperty("delta");
     });
 
     it("drops the staged post-anchor calls on every final state, so the tokens never outlive the row", async () => {

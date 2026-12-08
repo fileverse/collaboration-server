@@ -24,7 +24,15 @@ export type ShareIntentKind = (typeof SHARE_INTENT_KINDS)[number];
 // `anchored` (P2): the receipt landed and a post-anchor gate call is still owed.
 // `superseded` (P3): a later click undid this one before it anchored (add X then
 // remove X); closed by the executor without an anchor, retained like settled.
-export const SHARE_INTENT_STATES = ["queued", "admitted", "anchoring", "anchored", "settled", "failed", "superseded"] as const;
+export const SHARE_INTENT_STATES = [
+  "queued",
+  "admitted",
+  "anchoring",
+  "anchored",
+  "settled",
+  "failed",
+  "superseded",
+] as const;
 export type ShareIntentState = (typeof SHARE_INTENT_STATES)[number];
 
 /**
@@ -64,6 +72,9 @@ interface IShareIntent extends MongooseDocument {
   postAnchorAttempts: number;
   /** when the receipt sweep last asked the bundler about it; round-robins the scan */
   sweptAt: number | null;
+  /** the device (one id per tab) that admitted the row, and until when it may run it alone */
+  leaseHolder: string | null;
+  leaseUntil: number | null;
   /** set on `settled`; the TTL index below expires the row from it */
   settledAt: Date | null;
   createdAt: number;
@@ -83,6 +94,8 @@ const ShareIntentSchema = new Schema<IShareIntent>({
   postAnchor: { type: Schema.Types.Mixed, default: null },
   postAnchorAttempts: { type: Number, default: 0 },
   sweptAt: { type: Number, default: null },
+  leaseHolder: { type: String, default: null },
+  leaseUntil: { type: Number, default: null },
   settledAt: { type: Date, default: null },
   createdAt: { type: Number, required: true },
   updatedAt: { type: Number, required: true },

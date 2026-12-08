@@ -497,6 +497,8 @@ export interface ServerConfig {
     postAnchorMaxAttempts: number;
     /** the longest wait between two post-anchor attempts on one row */
     postAnchorMaxBackoffMs: number;
+    /** a device's hold on a row it admitted */
+    leaseMs: number;
     /** how long a settled intent stays listed before Mongo expires it */
     settledTtlSeconds: number;
   };

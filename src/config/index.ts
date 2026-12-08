@@ -84,5 +84,7 @@ export const config: ServerConfig = {
       process.env.SHARE_INTENT_POST_ANCHOR_MAX_BACKOFF_MS,
       60 * 60 * 1000
     ),
+    /** how long the device that admitted a row may run it before another device may take it over */
+    leaseMs: positiveInt(process.env.SHARE_INTENT_LEASE_MS, 5 * 60 * 1000),
   },
 };

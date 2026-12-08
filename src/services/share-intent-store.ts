@@ -7,6 +7,7 @@ import type {
 } from "../database/models";
 import type { ShareIntentRecord } from "../types/index";
 import { logger } from "./logger";
+import { config } from "../config/index";
 
 // Share intents keep their own per-document counter so their seq never
 // interleaves with the update stream's (Counter._id = documentId).
@@ -83,6 +84,15 @@ export interface PatchShareIntentInput {
   error?: string | null;
   /** the gate calls owed after the receipt (P2); staged by the device before it sends the anchor */
   postAnchor?: ShareIntentPostAnchor | null;
+  /**
+   * The device making the move (one id per tab). On `admitted` and `anchoring`
+   * the row is leased to it: another holder is refused until the lease has
+   * run out, so two devices never anchor the same row. A move to `admitted`
+   * without a holder (the sweep requeueing a dropped send) clears the lease.
+   */
+  holder?: string;
+  /** a rewritten delta for an open row (P3 supersede); taken with `admitted` only */
+  delta?: string;
 }
 
 /** A stored row with the fields the worker needs that the wire record leaves out. */
@@ -179,12 +189,30 @@ export class ShareIntentStore {
       (from) => from === patch.state || canTransition(from, patch.state)
     );
     const now = Date.now();
+    const running = patch.state === "admitted" || patch.state === "anchoring";
+    const final =
+      patch.state === "settled" || patch.state === "failed" || patch.state === "superseded";
+    // A row being run is leased to the holder that admitted it. Another holder
+    // may take it only once the lease has run out (the first device is gone).
+    const leaseFilter =
+      running && patch.holder
+        ? {
+            $or: [
+              { leaseUntil: null },
+              { leaseUntil: { $lt: now } },
+              { leaseHolder: patch.holder },
+            ],
+          }
+        : {};
+    // A rewritten delta (P3 supersede) is only ever stored on an open row.
+    const resealed = patch.delta !== undefined && patch.state === "admitted";
     const updated = await ShareIntentModel.findOneAndUpdate(
       {
         _id: intentId,
         documentId,
         state: { $in: allowedFrom },
         ...(opts.expectUserOpHash !== undefined ? { userOpHash: opts.expectUserOpHash } : {}),
+        ...leaseFilter,
       },
       {
         $set: {
@@ -192,19 +220,26 @@ export class ShareIntentStore {
           updatedAt: now,
           ...(patch.userOpHash !== undefined ? { userOpHash: patch.userOpHash } : {}),
           ...(patch.error !== undefined ? { error: patch.error } : {}),
+          ...(resealed ? { delta: patch.delta } : {}),
           // Retry clears the last failure and the calls staged for the run that
-          // failed: the next run stages its own, at the epoch it lands on.
-          ...(patch.state === "admitted"
+          // failed: the next run stages its own, at the epoch it lands on. A
+          // reseal keeps them: the row stays with the run that staged them.
+          ...(patch.state === "admitted" && !resealed
             ? { error: null, postAnchor: null, postAnchorAttempts: 0 }
             : {}),
           // A final row owes the gate nothing: the staged tokens must not outlive it
           // (a settled row keeps its retention, a failed one has none).
-          ...(patch.state === "settled" || patch.state === "failed" || patch.state === "superseded"
-            ? { postAnchor: null }
-            : {}),
+          ...(final ? { postAnchor: null } : {}),
           ...(patch.postAnchor !== undefined && patch.state === "admitted"
             ? { postAnchor: patch.postAnchor }
             : {}),
+          // The lease: taken or refreshed by a named holder, cleared by the
+          // sweep's requeue (no holder) and on every final state.
+          ...(running && patch.holder
+            ? { leaseHolder: patch.holder, leaseUntil: now + config.shareIntents.leaseMs }
+            : running || final
+              ? { leaseHolder: null, leaseUntil: null }
+              : {}),
           ...(patch.state === "settled" || patch.state === "superseded"
             ? { settledAt: new Date(now) }
             : {}), // starts the retention clock
@@ -215,16 +250,22 @@ export class ShareIntentStore {
     if (updated) return toShareIntentRecord(updated as IShareIntent);
     const current = await ShareIntentModel.findOne({ _id: intentId, documentId }).lean();
     if (!current) return null;
-    if (
-      opts.expectUserOpHash !== undefined &&
-      (current as IShareIntent).userOpHash !== opts.expectUserOpHash
-    ) {
+    const row = current as IShareIntent;
+    if (opts.expectUserOpHash !== undefined && row.userOpHash !== opts.expectUserOpHash) {
       // The row moved on to another send since the caller read it: not a conflict, just not ours.
       return null;
     }
-    throw new ShareIntentConflictError(
-      `cannot move intent from ${(current as IShareIntent).state} to ${patch.state}`
-    );
+    if (
+      running &&
+      patch.holder &&
+      allowedFrom.includes(row.state) &&
+      row.leaseHolder &&
+      row.leaseHolder !== patch.holder &&
+      (row.leaseUntil ?? 0) >= now
+    ) {
+      throw new ShareIntentLeaseError("intent is held by another device");
+    }
+    throw new ShareIntentConflictError(`cannot move intent from ${row.state} to ${patch.state}`);
   }
 
   /**
@@ -310,5 +351,8 @@ export class ShareIntentConflictError extends Error {
     this.name = "ShareIntentConflictError";
   }
 }
+
+/** The row is leased to another device whose lease has not run out. */
+export class ShareIntentLeaseError extends ShareIntentConflictError {}
 
 export const shareIntentStore = new ShareIntentStore();

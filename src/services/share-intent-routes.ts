@@ -4,7 +4,11 @@ import type { ShareIntentRecord } from "../types/index";
 import type { AuthService } from "./auth";
 import type { SessionManager } from "./session-manager";
 import { ShareIntentConflictError, type ShareIntentStore } from "./share-intent-store";
-import { SHARE_INTENT_KINDS, SHARE_INTENT_STATES, type ShareIntentPostAnchor } from "../database/models";
+import {
+  SHARE_INTENT_KINDS,
+  SHARE_INTENT_STATES,
+  type ShareIntentPostAnchor,
+} from "../database/models";
 import { logger } from "./logger";
 
 // Share intents (TEC-3404 P1): the owner's device POSTs one per sharing click,
@@ -41,7 +45,8 @@ async function authorizeOwner(
   }
   const authorized = await deps.authService.verifyOwnerOp({
     ddocId: documentId,
-    boundOwnerIdentityDid: (session as { ownerIdentityDid?: string | null }).ownerIdentityDid ?? null,
+    boundOwnerIdentityDid:
+      (session as { ownerIdentityDid?: string | null }).ownerIdentityDid ?? null,
     boundOwnerDid: session.ownerDid ?? null,
     identityToken: typeof identityToken === "string" ? identityToken : undefined,
     ownerToken: typeof ownerToken === "string" ? ownerToken : undefined,
@@ -67,7 +72,8 @@ const MAX_POST_ANCHOR_CALLS = 4;
 const isPostAnchor = (v: unknown): v is ShareIntentPostAnchor => {
   if (!v || typeof v !== "object") return false;
   const calls = (v as { calls?: unknown }).calls;
-  if (!Array.isArray(calls) || calls.length === 0 || calls.length > MAX_POST_ANCHOR_CALLS) return false;
+  if (!Array.isArray(calls) || calls.length === 0 || calls.length > MAX_POST_ANCHOR_CALLS)
+    return false;
   return calls.every((c) => {
     if (!c || typeof c !== "object") return false;
     const call = c as Record<string, unknown>;
@@ -83,7 +89,8 @@ const isPostAnchor = (v: unknown): v is ShareIntentPostAnchor => {
       typeof call.ownerUcan === "string" &&
       call.ownerUcan.length > 0 &&
       // the identity proof is optional at the gate (legacy docs have no binding)
-      (call.identityUcan === undefined || (typeof call.identityUcan === "string" && call.identityUcan.length > 0))
+      (call.identityUcan === undefined ||
+        (typeof call.identityUcan === "string" && call.identityUcan.length > 0))
     );
   });
 };
@@ -112,8 +119,7 @@ export function createShareIntentCreateHandler(deps: ShareIntentRouteDeps) {
         res.status(400).json({ error: "intent.state must be queued or admitted" });
         return;
       }
-      const baseGateHash =
-        typeof intent.baseGateHash === "string" ? intent.baseGateHash : null;
+      const baseGateHash = typeof intent.baseGateHash === "string" ? intent.baseGateHash : null;
 
       if (!(await authorizeOwner(deps, "create", documentId, body, res))) return;
 
@@ -137,7 +143,7 @@ export function createShareIntentCreateHandler(deps: ShareIntentRouteDeps) {
   };
 }
 
-/** PATCH /documents/:documentId/intents/:intentId — body { sessionDid, identityToken, state, userOpHash?, error?, postAnchor? } */
+/** PATCH /documents/:documentId/intents/:intentId — body { sessionDid, identityToken, state, holder?, userOpHash?, error?, postAnchor?, delta? } */
 export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
   return async (req: Request, res: Response): Promise<void> => {
     try {
@@ -147,7 +153,11 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
         res.status(400).json({ error: "state is invalid" });
         return;
       }
-      if (body.userOpHash !== undefined && body.userOpHash !== null && typeof body.userOpHash !== "string") {
+      if (
+        body.userOpHash !== undefined &&
+        body.userOpHash !== null &&
+        typeof body.userOpHash !== "string"
+      ) {
         res.status(400).json({ error: "userOpHash must be a string" });
         return;
       }
@@ -160,8 +170,32 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
         res.status(400).json({ error: "error must be a string" });
         return;
       }
-      if (body.postAnchor !== undefined && body.postAnchor !== null && !isPostAnchor(body.postAnchor)) {
+      if (
+        body.postAnchor !== undefined &&
+        body.postAnchor !== null &&
+        !isPostAnchor(body.postAnchor)
+      ) {
         res.status(400).json({ error: "postAnchor is invalid" });
+        return;
+      }
+      // A device running a row names itself, so the row is leased to it.
+      if (
+        body.holder !== undefined &&
+        (typeof body.holder !== "string" || !body.holder || body.holder.length > 128)
+      ) {
+        res.status(400).json({ error: "holder is invalid" });
+        return;
+      }
+      if ((body.state === "admitted" || body.state === "anchoring") && body.holder === undefined) {
+        res.status(400).json({ error: "admitted and anchoring require holder" });
+        return;
+      }
+      // A rewritten delta (P3 supersede) only ever lands on an open row.
+      if (
+        body.delta !== undefined &&
+        (typeof body.delta !== "string" || !body.delta || body.state !== "admitted")
+      ) {
+        res.status(400).json({ error: "delta must be a string and is taken with admitted only" });
         return;
       }
 
@@ -169,9 +203,13 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
 
       const updated = await deps.shareIntentStore.patchIntent(documentId, intentId, {
         state: body.state,
+        ...(body.holder !== undefined ? { holder: body.holder as string } : {}),
+        ...(body.delta !== undefined ? { delta: body.delta as string } : {}),
         ...(body.userOpHash !== undefined ? { userOpHash: body.userOpHash as string | null } : {}),
         ...(body.error !== undefined ? { error: body.error as string | null } : {}),
-        ...(body.postAnchor !== undefined ? { postAnchor: body.postAnchor as ShareIntentPostAnchor | null } : {}),
+        ...(body.postAnchor !== undefined
+          ? { postAnchor: body.postAnchor as ShareIntentPostAnchor | null }
+          : {}),
       });
       if (!updated) {
         res.status(404).json({ error: "Intent not found" });
