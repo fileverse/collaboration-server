@@ -138,6 +138,21 @@ describe("ShareIntentStore", () => {
       expect(taken?.state).toBe("admitted");
     });
 
+    it("refuses to close a row as superseded while another device's lease on it runs", async () => {
+      findOneAndUpdate.mockReturnValue(lean(null));
+      findOne.mockReturnValueOnce(
+        lean(row({ state: "admitted", leaseHolder: "tab-1", leaseUntil: Date.now() + 60_000 }))
+      );
+      await expect(
+        store.patchIntent("doc-1", "i-1", { state: "superseded", holder: "tab-2" })
+      ).rejects.toBeInstanceOf(ShareIntentLeaseError);
+      expect(findOneAndUpdate.mock.calls[0][0].$or).toEqual([
+        { leaseUntil: null },
+        { leaseUntil: { $lt: expect.any(Number) } },
+        { leaseHolder: "tab-2" },
+      ]);
+    });
+
     it("clears the lease on the sweep's requeue (no holder) and on every final state", async () => {
       findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted" })));
       await store.patchIntent("doc-1", "i-1", { state: "admitted", userOpHash: null, error: null });

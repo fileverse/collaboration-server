@@ -194,16 +194,13 @@ export class ShareIntentStore {
       patch.state === "settled" || patch.state === "failed" || patch.state === "superseded";
     // A row being run is leased to the holder that admitted it. Another holder
     // may take it only once the lease has run out (the first device is gone).
-    const leaseFilter =
-      running && patch.holder
-        ? {
-            $or: [
-              { leaseUntil: null },
-              { leaseUntil: { $lt: now } },
-              { leaseHolder: patch.holder },
-            ],
-          }
-        : {};
+    // Closing a row as superseded honours the lease too: a device pairing an
+    // open add with a later remove must not close an add another device is
+    // anchoring at that moment, or the add lands and the remove never runs.
+    const leaseChecked = (running || patch.state === "superseded") && !!patch.holder;
+    const leaseFilter = leaseChecked
+      ? { $or: [{ leaseUntil: null }, { leaseUntil: { $lt: now } }, { leaseHolder: patch.holder }] }
+      : {};
     // A rewritten delta (P3 supersede) is only ever stored on an open row.
     const resealed = patch.delta !== undefined && patch.state === "admitted";
     const updated = await ShareIntentModel.findOneAndUpdate(
@@ -256,8 +253,7 @@ export class ShareIntentStore {
       return null;
     }
     if (
-      running &&
-      patch.holder &&
+      leaseChecked &&
       allowedFrom.includes(row.state) &&
       row.leaseHolder &&
       row.leaseHolder !== patch.holder &&
