@@ -2,7 +2,10 @@ import type { Job } from "agenda";
 import { agenda } from "../agenda.js";
 import { config } from "../../config/index.js";
 import { shareIntentStore } from "../../services/share-intent-store";
-import { settleAnchoredIntents, settleAnchoringIntents } from "../../services/share-intent-receipts";
+import {
+  settleAnchoredIntents,
+  settleAnchoringIntents,
+} from "../../services/share-intent-receipts";
 import { getUserOperationOutcome, isBundlerConfigured } from "../../utils/bundler";
 import { isGateConfigured, revokeAtGate } from "../../utils/gate";
 import { logger } from "../../services/logger";
@@ -15,12 +18,21 @@ const jobName = "SHARE_INTENT_RECEIPTS";
 // stay `anchoring` for good. The gate URL is required too (P2): without it a
 // cut whose tab closed would leave the removed member reading until the
 // owner's next open.
-async function setupJob() {
-  if (!isBundlerConfigured()) {
-    throw new Error(`[${jobName}] BUNDLER_RPC_URL is required for the share intent receipt sweep`);
-  }
-  if (!isGateConfigured()) {
-    throw new Error(`[${jobName}] GATE_URL is required for the share intent post-anchor calls`);
+//
+// A missing variable disables THIS job only. The worker also runs the publish
+// reconcile job, which predates share intents and must keep running whatever
+// the state of the intent env; throwing here would take the whole process
+// down with it. Returns true when the job was registered.
+async function setupJob(): Promise<boolean> {
+  const missing = [
+    ...(isBundlerConfigured() ? [] : ["BUNDLER_RPC_URL"]),
+    ...(isGateConfigured() ? [] : ["GATE_URL"]),
+  ];
+  if (missing.length > 0) {
+    logger.error(
+      `[${jobName}] not started: ${missing.join(" and ")} unset. Share intents left by a closed tab will not settle until it is set.`
+    );
+    return false;
   }
   agenda.define(jobName, async (job: Job, done: (err?: Error) => void) => {
     try {
@@ -32,7 +44,10 @@ async function setupJob() {
         minAgeMs: config.shareIntents.receiptMinAgeMs,
         batchSize: config.shareIntents.batchSize,
       };
-      const receipts = await settleAnchoringIntents({ ...common, readOutcome: getUserOperationOutcome });
+      const receipts = await settleAnchoringIntents({
+        ...common,
+        readOutcome: getUserOperationOutcome,
+      });
       if (receipts.scanned > 0)
         logger.info(
           `[${jobName}] scanned=${receipts.scanned} settled=${receipts.settled} anchored=${receipts.anchored} failed=${receipts.failed} requeued=${receipts.requeued}`
@@ -49,6 +64,7 @@ async function setupJob() {
     }
   });
   await agenda.every(config.shareIntents.receiptInterval, jobName);
+  return true;
 }
 
 export default { setupJob };
