@@ -213,7 +213,8 @@ describe("settleAnchoringIntents", () => {
     expect(store.recordPostAnchorAttempt).toHaveBeenCalledWith(
       "doc-1",
       "cut",
-      "gate /revoke HTTP 503"
+      "gate /revoke HTTP 503",
+      expect.any(Function)
     );
     expect(store.patchIntent).toHaveBeenCalledTimes(1); // only the anchored move
   });
@@ -321,28 +322,25 @@ describe("runPostAnchor", () => {
 });
 
 describe("settleAnchoredIntents", () => {
-  it("waits out a row's backoff before asking the gate again: the wait doubles per failed attempt up to the cap", async () => {
+  it("asks the store for rows due now (the backoff is on the row, not filtered after the page) and hands each failed attempt its backoff", async () => {
     const { postAnchorBackoffMs } = await import("../../services/share-intent-receipts");
     expect([0, 1, 2, 3, 6, 7].map((n) => postAnchorBackoffMs(n, 60_000, 3_600_000))).toEqual([
       60_000, 120_000, 240_000, 480_000, 3_600_000, 3_600_000,
     ]);
-    const due = anchoring("due", "0x1", 100_000 - 500_000, {
-      state: "anchored",
-      postAnchor: { calls: [revokeCall()] },
-      postAnchorAttempts: 3,
-    });
-    const notYet = anchoring("wait", "0x2", 100_000 - 70_000, {
+    const due = anchoring("due", "0x1", 0, {
       state: "anchored",
       postAnchor: { calls: [revokeCall()] },
       postAnchorAttempts: 3,
     });
     const store = {
-      listAnchoredOlderThan: vi.fn().mockResolvedValue([due, notYet]),
+      listAnchoredOlderThan: vi.fn().mockResolvedValue([due]),
       patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({ ...due, ...patch })),
       markSwept: vi.fn(async () => undefined),
       recordPostAnchorAttempt: vi.fn(async () => 4),
     };
-    const callGate = vi.fn(async (): Promise<GateCallOutcome> => ({ outcome: "ok" }));
+    const callGate = vi.fn(
+      async (): Promise<GateCallOutcome> => ({ outcome: "unavailable", reason: "503" })
+    );
     const out = await settleAnchoredIntents({
       store,
       callGate,
@@ -352,9 +350,30 @@ describe("settleAnchoredIntents", () => {
       maxBackoffMs: 3_600_000,
       batchSize: 25,
     });
-    expect(out).toEqual({ scanned: 1, settled: 1, retried: 0, failed: 0 });
-    expect(store.markSwept).toHaveBeenCalledWith(["due"], 100_000);
-    expect(callGate).toHaveBeenCalledTimes(1);
+    expect(store.listAnchoredOlderThan).toHaveBeenCalledWith(40_000, 25, 100_000);
+    expect(out).toEqual({ scanned: 1, settled: 0, retried: 1, failed: 0 });
+    const backoff = (store.recordPostAnchorAttempt.mock.calls[0] as unknown[])[3] as (
+      n: number
+    ) => number;
+    expect([backoff(1), backoff(4), backoff(9)]).toEqual([120_000, 960_000, 3_600_000]);
+  });
+
+  it("treats reinstated-since as done: the member was re-invited after the pair was minted, nothing to cut", async () => {
+    const store = {
+      patchIntent: vi.fn(async (_doc: string, id: string, patch: any) => ({ id, ...patch })),
+      recordPostAnchorAttempt: vi.fn(async () => 1),
+    };
+    const out = await runPostAnchor(
+      anchoring("cut", "0x1", 0, { state: "anchored", postAnchor: { calls: [revokeCall()] } }),
+      {
+        store,
+        callGate: vi.fn(async () => ({ outcome: "reinstated-since" as const })),
+        maxAttempts: 12,
+      }
+    );
+    expect(out).toBe("settled");
+    expect(store.patchIntent).toHaveBeenCalledWith("doc-1", "cut", { state: "settled" });
+    expect(store.recordPostAnchorAttempt).not.toHaveBeenCalled();
   });
 
   it("runs the owed calls of rows left anchored and counts the outcomes", async () => {
@@ -388,7 +407,7 @@ describe("settleAnchoredIntents", () => {
       minAgeMs: 60_000,
       batchSize: 50,
     });
-    expect(store.listAnchoredOlderThan).toHaveBeenCalledWith(40_000, 50);
+    expect(store.listAnchoredOlderThan).toHaveBeenCalledWith(40_000, 50, 100_000);
     expect(store.markSwept).toHaveBeenCalledWith(["a", "b"], 100_000);
     expect(out).toEqual({ scanned: 2, settled: 1, retried: 1, failed: 0 });
   });

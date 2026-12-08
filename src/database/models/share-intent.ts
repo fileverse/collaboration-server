@@ -70,6 +70,8 @@ interface IShareIntent extends MongooseDocument {
   postAnchor: ShareIntentPostAnchor | null;
   /** worker passes that tried the post-anchor calls and could not finish them */
   postAnchorAttempts: number;
+  /** not before this does the gate pass ask again; set with each failed attempt */
+  nextAttemptAt: number | null;
   /** when the receipt sweep last asked the bundler about it; round-robins the scan */
   sweptAt: number | null;
   /** the device (one id per tab) that admitted the row, and until when it may run it alone */
@@ -93,6 +95,7 @@ const ShareIntentSchema = new Schema<IShareIntent>({
   error: { type: String, default: null },
   postAnchor: { type: Schema.Types.Mixed, default: null },
   postAnchorAttempts: { type: Number, default: 0 },
+  nextAttemptAt: { type: Number, default: null },
   sweptAt: { type: Number, default: null },
   leaseHolder: { type: String, default: null },
   leaseUntil: { type: Number, default: null },

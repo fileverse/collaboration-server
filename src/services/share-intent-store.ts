@@ -295,8 +295,21 @@ export class ShareIntentStore {
    * for `minAgeMs`: the device's tab did not finish the call, so the worker
    * runs it with the op-scoped tokens the device staged.
    */
-  async listAnchoredOlderThan(cutoffMs: number, limit: number): Promise<ShareIntentWorkerRow[]> {
-    return this.listForSweep({ state: "anchored", postAnchor: { $ne: null } }, cutoffMs, limit);
+  async listAnchoredOlderThan(
+    cutoffMs: number,
+    limit: number,
+    now: number = Date.now()
+  ): Promise<ShareIntentWorkerRow[]> {
+    return this.listForSweep(
+      {
+        state: "anchored",
+        postAnchor: { $ne: null },
+        // a row still inside its backoff waits; it must not take the page from a fresh one
+        $and: [{ $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: now } }] }],
+      },
+      cutoffMs,
+      limit
+    );
   }
 
   private async listForSweep(
@@ -324,14 +337,25 @@ export class ShareIntentStore {
   async recordPostAnchorAttempt(
     documentId: string,
     intentId: string,
-    error: string
+    error: string,
+    /** the wait before the next attempt, from the attempts made so far; none means ask next pass */
+    backoffMs?: (attempts: number) => number
   ): Promise<number | null> {
+    const now = Date.now();
     const updated = await ShareIntentModel.findOneAndUpdate(
       { _id: intentId, documentId, state: "anchored" },
-      { $inc: { postAnchorAttempts: 1 }, $set: { error, updatedAt: Date.now() } },
+      { $inc: { postAnchorAttempts: 1 }, $set: { error, updatedAt: now } },
       { new: true }
     ).lean();
-    return updated ? ((updated as IShareIntent).postAnchorAttempts ?? 0) : null;
+    if (!updated) return null;
+    const attempts = (updated as IShareIntent).postAnchorAttempts ?? 0;
+    if (backoffMs) {
+      await ShareIntentModel.updateOne(
+        { _id: intentId, documentId, state: "anchored" },
+        { $set: { nextAttemptAt: now + backoffMs(attempts) } }
+      );
+    }
+    return attempts;
   }
 
   /** Record that the sweep asked the bundler about these intents. */

@@ -12,6 +12,8 @@ export type GateCallOutcome =
   | { outcome: "ok" }
   /** the gate's epoch is already past the call's target */
   | { outcome: "stale-epoch" }
+  /** the member was re-invited since this pair was minted: nothing to cut, the call is done */
+  | { outcome: "reinstated-since" }
   /** the gate refused the call for good: bad or expired tokens, unknown doc, bad body */
   | { outcome: "rejected"; reason: string }
   /** the gate could not be reached or answered with a server error; try again */
@@ -49,11 +51,16 @@ export const revokeAtGate = async (call: ShareIntentPostAnchorCall): Promise<Gat
     });
   } catch (error) {
     logger.error({ err: error }, "Error calling the gate");
-    return { outcome: "unavailable", reason: `gate unreachable: ${(error as Error)?.message ?? error}` };
+    return {
+      outcome: "unavailable",
+      reason: `gate unreachable: ${(error as Error)?.message ?? error}`,
+    };
   }
   if (response.ok) return { outcome: "ok" };
   const message = await gateMessage(response);
   if (response.status === 409 && message === "STALE_EPOCH") return { outcome: "stale-epoch" };
+  if (response.status === 409 && message === "REINSTATED_SINCE")
+    return { outcome: "reinstated-since" };
   const reason = `gate /revoke HTTP ${response.status}${message ? ` ${message}` : ""}`;
   if (response.status >= 500 || response.status === 429) return { outcome: "unavailable", reason };
   return { outcome: "rejected", reason };

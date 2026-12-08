@@ -23,6 +23,8 @@ export interface PostAnchorDeps {
   callGate: (call: ShareIntentPostAnchorCall) => Promise<GateCallOutcome>;
   /** transient gate failures tolerated before the row fails */
   maxAttempts: number;
+  /** the wait before the next attempt, from the attempts made so far */
+  backoffMs?: (attempts: number) => number;
 }
 
 export type PostAnchorResult = "settled" | "retry" | "failed" | "gone";
@@ -43,12 +45,20 @@ export const runPostAnchor = async (
     const result = await deps.callGate(call);
     if (result.outcome === "ok") continue;
     if (result.outcome === "stale-epoch" && !call.addToDenylist) continue;
+    // The member was re-invited after this pair was minted (a re-run of a call
+    // whose answer was lost): there is nothing to cut, the call is done.
+    if (result.outcome === "reinstated-since") continue;
     const reason =
       result.outcome === "stale-epoch"
         ? "the access gate moved on before this change applied; retry it"
         : result.reason;
     if (result.outcome === "unavailable") {
-      const attempts = await deps.store.recordPostAnchorAttempt(row.documentId, row.id, reason);
+      const attempts = await deps.store.recordPostAnchorAttempt(
+        row.documentId,
+        row.id,
+        reason,
+        deps.backoffMs
+      );
       if (attempts === null) return "gone";
       if (attempts < deps.maxAttempts) return "retry";
     }
@@ -72,6 +82,8 @@ export const settleAnchoringIntents = async (deps: {
   maxAttempts: number;
   now: number;
   minAgeMs: number;
+  /** the longest wait between two post-anchor attempts on one row */
+  maxBackoffMs?: number;
   batchSize: number;
 }): Promise<{
   scanned: number;
@@ -111,6 +123,8 @@ export const settleAnchoringIntents = async (deps: {
         store,
         callGate: deps.callGate,
         maxAttempts: deps.maxAttempts,
+        backoffMs: (attempts) =>
+          postAnchorBackoffMs(attempts, minAgeMs, deps.maxBackoffMs ?? 60 * 60 * 1000),
       });
       if (outcome === "settled") settled++;
       else if (outcome === "failed") failed++;
@@ -154,11 +168,11 @@ export const settleAnchoredIntents = async (deps: {
 }): Promise<{ scanned: number; settled: number; retried: number; failed: number }> => {
   const { store, now, minAgeMs, batchSize } = deps;
   const maxBackoffMs = deps.maxBackoffMs ?? 60 * 60 * 1000;
-  const listed = await store.listAnchoredOlderThan(now - minAgeMs, batchSize);
-  const candidates = listed.filter(
-    (row) =>
-      now - row.updatedAt >= postAnchorBackoffMs(row.postAnchorAttempts, minAgeMs, maxBackoffMs)
-  );
+  const backoffMs = (attempts: number) => postAnchorBackoffMs(attempts, minAgeMs, maxBackoffMs);
+  // Rows still inside their backoff are left out by the query itself (their
+  // nextAttemptAt is ahead of now), so they never take the page from a row
+  // that just reached anchored.
+  const candidates = await store.listAnchoredOlderThan(now - minAgeMs, batchSize, now);
   await store.markSwept(
     candidates.map((c) => c.id),
     now
@@ -171,6 +185,7 @@ export const settleAnchoredIntents = async (deps: {
       store,
       callGate: deps.callGate,
       maxAttempts: deps.maxAttempts,
+      backoffMs,
     });
     if (outcome === "settled") settled++;
     else if (outcome === "failed") failed++;

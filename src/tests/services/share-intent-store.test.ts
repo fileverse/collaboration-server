@@ -4,6 +4,7 @@ const findById = vi.fn();
 const findOne = vi.fn();
 const findOneAndUpdate = vi.fn();
 const updateMany = vi.fn();
+const updateOne = vi.fn();
 const find = vi.fn();
 const counterFindOneAndUpdate = vi.fn();
 const save = vi.fn();
@@ -20,6 +21,7 @@ vi.mock("../../database/models", () => ({
       findOne: (...a: unknown[]) => findOne(...a),
       findOneAndUpdate: (...a: unknown[]) => findOneAndUpdate(...a),
       updateMany: (...a: unknown[]) => updateMany(...a),
+      updateOne: (...a: unknown[]) => updateOne(...a),
       find: (...a: unknown[]) => find(...a),
     }
   ),
@@ -225,12 +227,14 @@ describe("ShareIntentStore", () => {
         ]),
     };
     find.mockReturnValue(chain);
-    const out = await store.listAnchoredOlderThan(40, 10);
+    const out = await store.listAnchoredOlderThan(40, 10, 100);
     expect(find).toHaveBeenCalledWith({
       state: "anchored",
       postAnchor: { $ne: null },
       updatedAt: { $lt: 40 },
       $or: [{ sweptAt: null }, { sweptAt: { $lt: 40 } }],
+      // a row inside its backoff is left out by the query, so it never takes the page
+      $and: [{ $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: 100 } }] }],
     });
     expect(chain.sort).toHaveBeenCalledWith({ sweptAt: 1, updatedAt: 1 });
     expect(out[0]).toMatchObject({ id: "i-1", postAnchorAttempts: 2, postAnchor: { calls: [] } });
@@ -245,6 +249,18 @@ describe("ShareIntentStore", () => {
     expect(update.$set.error).toBe("gate down");
     findOneAndUpdate.mockReturnValueOnce(lean(null));
     expect(await store.recordPostAnchorAttempt("doc-1", "i-1", "gate down")).toBeNull();
+  });
+
+  it("schedules the next attempt from the backoff for the attempts made so far", async () => {
+    findOneAndUpdate.mockReturnValueOnce(lean(row({ state: "anchored", postAnchorAttempts: 3 })));
+    updateOne.mockResolvedValue({ matchedCount: 1 });
+    const before = Date.now();
+    expect(await store.recordPostAnchorAttempt("doc-1", "i-1", "gate down", (n) => n * 1000)).toBe(
+      3
+    );
+    const [filter, update] = updateOne.mock.calls[0];
+    expect(filter).toEqual({ _id: "i-1", documentId: "doc-1", state: "anchored" });
+    expect(update.$set.nextAttemptAt).toBeGreaterThanOrEqual(before + 3000);
   });
 
   describe("createIntent", () => {
