@@ -89,7 +89,7 @@ describe("pinDocumentPortalIfAbsent", () => {
 
     // The caller's own portal is irrelevant to the return value — the effective
     // pin comes from the post-backfill read, which the mock stubs as "0xP1".
-    expect(result).toEqual({ portalAddress: "0xP1" });
+    expect(result).toEqual({ portalAddress: "0xP1", ownerDid: null });
   });
 
   it("legacy null-portal row: backfill runs, caller's portal wins the return (not null)", async () => {
@@ -125,7 +125,56 @@ describe("pinDocumentPortalIfAbsent", () => {
       appType: "ddoc",
     });
 
-    expect(result).toEqual({ portalAddress: null });
+    expect(result).toEqual({ portalAddress: null, ownerDid: null });
+  });
+
+  describe("the effective ownerDid", () => {
+    const row = (doc: Record<string, unknown>) => {
+      const select = vi.fn(() => ({ lean: () => Promise.resolve(doc) }));
+      findById.mockReturnValue({ select });
+      return select;
+    };
+    const pin = (extra: { expectedOwnerDid?: string } = {}) =>
+      store.pinDocumentPortalIfAbsent({
+        documentId: "d1",
+        portalAddress: "0xP1",
+        ownerDid: "did:key:y",
+        ownerIdentityDid: "did:key:i",
+        sessionDid: "did:key:s",
+        ddocId: "file-y",
+        appType: "ddoc",
+        ...extra,
+      });
+    const ddocIdBackfill = () =>
+      updateOne.mock.calls.filter(([, update]) => (update as { $set?: object }).$set && "ddocId" in (update as { $set: object }).$set);
+
+    it("returns the ownerDid it found", async () => {
+      const select = row({ portalAddress: "0xP1", ownerDid: "did:key:x" });
+      await expect(pin()).resolves.toEqual({ portalAddress: "0xP1", ownerDid: "did:key:x" });
+      expect(select).toHaveBeenCalledWith("portalAddress ownerDid");
+    });
+
+    it("skips the ddocId backfill when the row is pinned to another owner DID", async () => {
+      row({ portalAddress: "0xP1", ownerDid: "did:key:x" });
+      await pin({ expectedOwnerDid: "did:key:y" });
+      expect(ddocIdBackfill()).toHaveLength(0);
+    });
+
+    it("backfills ddocId for the pinned owner DID and for a row with no ownerDid", async () => {
+      row({ portalAddress: "0xP1", ownerDid: "did:key:y" });
+      await pin({ expectedOwnerDid: "did:key:y" });
+      expect(ddocIdBackfill()).toHaveLength(1);
+      updateOne.mockClear();
+      row({ portalAddress: "0xP1", ownerDid: null });
+      await pin({ expectedOwnerDid: "did:key:y" });
+      expect(ddocIdBackfill()).toHaveLength(1);
+    });
+
+    it("keeps today's backfill when no owner DID is expected", async () => {
+      row({ portalAddress: "0xP1", ownerDid: "did:key:x" });
+      await pin();
+      expect(ddocIdBackfill()).toHaveLength(1);
+    });
   });
 });
 

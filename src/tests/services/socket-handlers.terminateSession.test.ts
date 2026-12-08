@@ -1,8 +1,16 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { handleTerminateSession } from "../../services/socket-handlers";
 import type { AppServer, AppSocket } from "../../types";
 import type { SocketHandlerDeps } from "../../services/socket-handlers.deps";
 import { ErrorCode } from "../../types";
+import { collaboratorModeOn, getCollaboratorRoom } from "../../utils/collaborator";
+
+vi.mock("../../utils/collaborator", () => ({
+  collaboratorModeOn: vi.fn().mockReturnValue(false),
+  getCollaboratorRoom: vi.fn(),
+  isRoomOwner: vi.fn(),
+  resolveCollaboratorDid: vi.fn(),
+}));
 
 function createFakeIO(fetchSocketsResponse: any[] = []): AppServer {
   const fetchSocketsMock = vi.fn().mockResolvedValue(fetchSocketsResponse);
@@ -38,6 +46,8 @@ function createFakeSocket(broadcastOperator?: { emit: ReturnType<typeof vi.fn> }
 describe("handleTerminateSession", () => {
   const fakeAuthService = {
     verifyOwnerToken: vi.fn<[], Promise<string | null>>(),
+    verifyRoomOwnerToken: vi.fn<[], Promise<boolean>>(),
+    isLocallyValid: vi.fn<[], Promise<boolean>>(),
   };
   const fakeSessionManager = {
     getSession: vi.fn(),
@@ -106,6 +116,126 @@ describe("handleTerminateSession", () => {
       errorCode: ErrorCode.INVALID_ADDRESS,
     });
     expect(fakeAuthService.verifyOwnerToken).not.toHaveBeenCalled();
+  });
+
+  it("refuses a non-owner in a Collaborator room without the shared-DID path or a heal", async () => {
+    const room = { proxy: "0xb1", portal: "0xp", onChainName: "doc-1", creatorDid: "did:key:c" };
+    vi.mocked(getCollaboratorRoom).mockResolvedValueOnce(room as any);
+    fakeAuthService.verifyRoomOwnerToken.mockResolvedValueOnce(false);
+    fakeSessionManager.getSession.mockResolvedValue({
+      sessionDid: "test-session-did",
+      ownerDid: "match-owner-did",
+      portalAddress: "0x0000000000000000000000000000000000000002",
+    });
+    const fakeArgs = {
+      documentId: "test-document-id",
+      sessionDid: "test-session-did",
+      ownerToken: "test-owner-token",
+      ownerAddress: "0x0000000000000000000000000000000000000001",
+      contractAddress: "0x0000000000000000000000000000000000000002",
+    };
+    const callback = vi.fn();
+    await handleTerminateSession(deps, createFakeIO(), createFakeSocket(), fakeArgs, callback);
+    expect(fakeAuthService.verifyRoomOwnerToken).toHaveBeenCalledWith(room, fakeArgs.ownerToken, fakeArgs.ownerAddress);
+    expect(fakeAuthService.verifyOwnerToken).not.toHaveBeenCalled();
+    expect(fakeSessionManager.updateSessionOwnerDid).not.toHaveBeenCalled();
+    expect(fakeSessionManager.terminateSession).not.toHaveBeenCalled();
+    expect(callback).toHaveBeenCalledWith({
+      status: false,
+      statusCode: 401,
+      error: "Unauthorized",
+      errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+    });
+  });
+
+  it("looks the room up by the session's stored Portal, not the request's contractAddress", async () => {
+    const stored = "0x00000000000000000000000000000000000000aa";
+    const requested = "0x00000000000000000000000000000000000000bb";
+    vi.mocked(getCollaboratorRoom).mockResolvedValueOnce({ proxy: "0xb1", portal: stored } as any);
+    fakeAuthService.verifyRoomOwnerToken.mockResolvedValueOnce(false);
+    fakeSessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", portalAddress: stored });
+    const args = {
+      documentId: "d", sessionDid: "s", ownerToken: "t",
+      ownerAddress: "0x0000000000000000000000000000000000000001", contractAddress: requested,
+    };
+    await handleTerminateSession(deps, createFakeIO(), createFakeSocket(), args, vi.fn());
+    expect(getCollaboratorRoom).toHaveBeenCalledWith("d", stored, null, { fresh: true });
+    expect(fakeAuthService.verifyRoomOwnerToken).toHaveBeenCalledWith(
+      expect.objectContaining({ portal: stored }), "t", args.ownerAddress
+    );
+  });
+
+  describe("with Collaborator mode on", () => {
+    const stored = "0x00000000000000000000000000000000000000aa";
+    const args = {
+      documentId: "d", sessionDid: "s", ownerToken: "t",
+      ownerAddress: "0x0000000000000000000000000000000000000001", contractAddress: stored,
+    };
+    beforeEach(() => {
+      vi.mocked(collaboratorModeOn).mockReturnValue(true);
+      fakeSessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", portalAddress: stored });
+    });
+    afterEach(() => {
+      vi.mocked(collaboratorModeOn).mockReturnValue(false);
+    });
+
+    it("refuses a token that fails locally before any chain read", async () => {
+      fakeAuthService.isLocallyValid.mockResolvedValueOnce(false);
+      const callback = vi.fn();
+      await handleTerminateSession(deps, createFakeIO(), createFakeSocket(), args, callback);
+      expect(fakeAuthService.isLocallyValid).toHaveBeenCalledWith("t");
+      expect(callback).toHaveBeenCalledWith({
+        status: false,
+        statusCode: 401,
+        error: "Unauthorized",
+        errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+      });
+      expect(getCollaboratorRoom).not.toHaveBeenCalled();
+      expect(fakeAuthService.verifyOwnerToken).not.toHaveBeenCalled();
+      expect(fakeAuthService.verifyRoomOwnerToken).not.toHaveBeenCalled();
+      expect(fakeSessionManager.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it("goes on to the room lookup with a locally valid token", async () => {
+      fakeAuthService.isLocallyValid.mockResolvedValueOnce(true);
+      vi.mocked(getCollaboratorRoom).mockResolvedValueOnce({ proxy: "0xb1", portal: stored } as any);
+      fakeAuthService.verifyRoomOwnerToken.mockResolvedValueOnce(true);
+      const callback = vi.fn();
+      await handleTerminateSession(deps, createFakeIO(), createFakeSocket(), args, callback);
+      expect(getCollaboratorRoom).toHaveBeenCalledWith("d", stored, null, { fresh: true });
+      expect(fakeSessionManager.terminateSession).toHaveBeenCalledWith("d", "s");
+      expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: true }));
+    });
+  });
+
+  it("makes no local check with the factory unset", async () => {
+    fakeSessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", portalAddress: null });
+    fakeAuthService.verifyOwnerToken.mockResolvedValueOnce("od");
+    const args = {
+      documentId: "d", sessionDid: "s", ownerToken: "t",
+      ownerAddress: "0x0000000000000000000000000000000000000001",
+      contractAddress: "0x0000000000000000000000000000000000000002",
+    };
+    await handleTerminateSession(deps, createFakeIO(), createFakeSocket(), args, vi.fn());
+    expect(fakeAuthService.isLocallyValid).not.toHaveBeenCalled();
+    expect(fakeSessionManager.terminateSession).toHaveBeenCalled();
+  });
+
+  it("refuses without terminating when the room lookup fails", async () => {
+    const stored = "0x00000000000000000000000000000000000000aa";
+    vi.mocked(getCollaboratorRoom).mockRejectedValueOnce(new Error("rpc down"));
+    fakeSessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", portalAddress: stored });
+    const args = {
+      documentId: "d", sessionDid: "s", ownerToken: "t",
+      ownerAddress: "0x0000000000000000000000000000000000000001", contractAddress: stored,
+    };
+    const callback = vi.fn();
+    await handleTerminateSession(deps, createFakeIO(), createFakeSocket(), args, callback);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 500 }));
+    expect(fakeAuthService.verifyOwnerToken).not.toHaveBeenCalled();
+    expect(fakeAuthService.verifyRoomOwnerToken).not.toHaveBeenCalled();
+    expect(fakeSessionManager.deactivateSession).not.toHaveBeenCalled();
+    expect(fakeSessionManager.terminateSession).not.toHaveBeenCalled();
   });
 
   it("returns 404 when session is not found", async () => {

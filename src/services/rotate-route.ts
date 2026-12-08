@@ -56,6 +56,7 @@ export function createRotateSessionHandler(deps: RotateDeps, io: AppServer) {
       boundOwnerDid: oldSession.ownerDid ?? null,
       identityToken,
       ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+      roomPortal: oldSession.portalAddress,
     });
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });

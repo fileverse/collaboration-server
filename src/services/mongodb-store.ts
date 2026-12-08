@@ -362,7 +362,9 @@ export class MongoDBStore {
     sessionDid: string;
     ddocId: string | null;
     appType: AppType;
-  }): Promise<{ portalAddress: string | null }> {
+    /** When set, a row pinned to a different ownerDid gets no ddocId backfill. */
+    expectedOwnerDid?: string;
+  }): Promise<{ portalAddress: string | null; ownerDid: string | null }> {
     // 1. Ensure the row exists; pin all binding fields on INSERT only.
     await DocumentMetaModel.findOneAndUpdate(
       { _id: p.documentId },
@@ -386,17 +388,19 @@ export class MongoDBStore {
       { $set: { portalAddress: p.portalAddress } }
     );
     // 3. Read the effective pin.
-    const doc: any = await DocumentMetaModel.findById(p.documentId).select("portalAddress").lean();
+    const doc: any = await DocumentMetaModel.findById(p.documentId).select("portalAddress ownerDid").lean();
     const effective: string | null = doc?.portalAddress ?? null;
+    const ownerDid: string | null = doc?.ownerDid ?? null;
+    const otherOwner = p.expectedOwnerDid !== undefined && ownerDid !== null && ownerDid !== p.expectedOwnerDid;
     // 4. Backfill ddocId only for the pinned portal: the caller is rejected on a mismatch, and
     // a write-once value must not be settable by that rejected caller.
-    if (p.ddocId && effective && effective.toLowerCase() === p.portalAddress.toLowerCase()) {
+    if (p.ddocId && !otherOwner && effective && effective.toLowerCase() === p.portalAddress.toLowerCase()) {
       await DocumentMetaModel.updateOne(
         { _id: p.documentId, $or: [{ ddocId: null }, { ddocId: { $exists: false } }] },
         { $set: { ddocId: p.ddocId } }
       );
     }
-    return { portalAddress: effective };
+    return { portalAddress: effective, ownerDid };
   }
 
   async getDocumentMeta(
@@ -405,6 +409,13 @@ export class MongoDBStore {
     const meta: any = await DocumentMetaModel.findById(documentId).select("editLock title").lean();
     if (!meta) return null;
     return { editLock: meta.editLock ?? null, title: meta.title ?? null };
+  }
+
+  // The pinned on-chain name and first owner, for Collaborator rooms.
+  async getDocumentAnchor(documentId: string): Promise<{ ddocId: string | null; ownerDid: string | null } | null> {
+    const meta: any = await DocumentMetaModel.findById(documentId).select("ddocId ownerDid").lean();
+    if (!meta) return null;
+    return { ddocId: meta.ddocId ?? null, ownerDid: meta.ownerDid ?? null };
   }
 
   // Wire-format lock. No row means ECIES.

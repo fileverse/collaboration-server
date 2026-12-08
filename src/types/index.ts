@@ -358,6 +358,15 @@ export interface InterServerEvents {
   ping: () => void;
 }
 
+export interface CollaboratorRoom {
+  proxy: `0x${string}`;
+  portal: `0x${string}`;
+  /** The file's name on the Portal (its appFileId). */
+  onChainName: string;
+  /** The DID pinned on the document at its first owner bind. */
+  creatorDid: string | null;
+}
+
 export interface SocketData {
   documentId: string;
   sessionDid: string;
@@ -374,6 +383,8 @@ export interface SocketData {
    *  room has a bound owner identity — legacy dsheet rooms keep legacy semantics). */
   editPlaneEnforced?: boolean;
   wireFormats?: WireFormat[];
+  /** A Collaborator room's caller, for the rechecks on open sockets. */
+  workspace?: CollaboratorRoom & { did: string; address: string };
 }
 
 // ***************************************
@@ -427,6 +438,7 @@ export interface ServerConfig {
   gate: {
     did: string | undefined;
   };
+  collaborator: { factoryAddress?: string };
   rateLimit: {
     windowMs: number;
     max: number;

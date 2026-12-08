@@ -9,6 +9,15 @@ vi.mock("../../utils/contract", () => ({
   getOwnerDid: vi.fn(),
   refreshOwnerDid: vi.fn(),
 }));
+vi.mock("../../utils/collaborator", () => ({
+  collaboratorModeOn: vi.fn().mockReturnValue(false),
+  getCollaboratorProxy: vi.fn().mockResolvedValue(null),
+  getCollaboratorRoom: vi.fn().mockResolvedValue(null),
+  isRoomOwner: vi.fn(),
+  markNoProxyAuthenticated: vi.fn(),
+  readPortalOwner: vi.fn(),
+  resolveCollaboratorDid: vi.fn(),
+}));
 
 describe("verifyCollaborationToken cache (R4a)", () => {
   beforeEach(() => {

@@ -1,4 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+
+vi.mock("../../utils/collaborator", () => ({
+  collaboratorModeOn: vi.fn().mockReturnValue(false),
+  getCollaboratorProxy: vi.fn().mockResolvedValue(null),
+  getCollaboratorRoom: vi.fn().mockResolvedValue(null),
+  isRoomOwner: vi.fn(),
+  markNoProxyAuthenticated: vi.fn(),
+  readPortalOwner: vi.fn(),
+  resolveCollaboratorDid: vi.fn(),
+}));
 import { handleAuth } from "../../services/socket-handlers";
 import { createRotateSessionHandler } from "../../services/rotate-route";
 import {
