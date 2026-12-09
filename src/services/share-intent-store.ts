@@ -222,7 +222,12 @@ export class ShareIntentStore {
           // failed: the next run stages its own, at the epoch it lands on. A
           // reseal keeps them: the row stays with the run that staged them.
           ...(patch.state === "admitted" && !resealed
-            ? { error: null, postAnchor: null, postAnchorAttempts: 0 }
+            ? {
+                error: null,
+                postAnchor: null,
+                postAnchorAttempts: 0,
+                nextAttemptAt: null,
+              }
             : {}),
           // A final row owes the gate nothing: the staged tokens must not outlive it
           // (a settled row keeps its retention, a failed one has none).

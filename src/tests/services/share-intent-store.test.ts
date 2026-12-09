@@ -100,13 +100,17 @@ describe("ShareIntentStore", () => {
       expect(await store.patchIntent("doc-1", "nope", { state: "failed" })).toBeNull();
     });
 
-    it("clears the last error and the staged post-anchor calls on Retry, and carries the hash on anchoring", async () => {
+    it("clears the last error, the staged post-anchor calls and the backoff on Retry, and carries the hash on anchoring", async () => {
       findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted" })));
       await store.patchIntent("doc-1", "i-1", { state: "admitted" });
+      // nextAttemptAt too: a row that failed after a backed-off attempt and is
+      // retried inside the hour must not be skipped by the gate pass once it
+      // is anchored again.
       expect(findOneAndUpdate.mock.calls[0][1].$set).toMatchObject({
         error: null,
         postAnchor: null,
         postAnchorAttempts: 0,
+        nextAttemptAt: null,
       });
       findOneAndUpdate.mockReturnValue(lean(row({ state: "anchoring", userOpHash: "0xnew" })));
       await store.patchIntent("doc-1", "i-1", { state: "anchoring", userOpHash: "0xnew" });
