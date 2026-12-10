@@ -29,6 +29,12 @@ import { createRotateSessionHandler } from "./services/rotate-route";
 import { rotationCoordinator } from "./services/rotation-coordinator";
 import { createFlushHandler } from "./services/flush-route";
 import { createDeletedFileWebhookHandler } from "./services/deleted-file-webhook";
+import {
+  createShareIntentCreateHandler,
+  createShareIntentPatchHandler,
+  createShareIntentListHandler,
+} from "./services/share-intent-routes";
+import { shareIntentStore } from "./services/share-intent-store";
 import { markDraining } from "./services/lifecycle";
 import { createLightNode } from "@waku/sdk";
 import protobuf from "protobufjs";
@@ -165,6 +171,22 @@ class CollaborationServer {
           }
         },
       })
+    );
+    // Share intents (TEC-3404 P1): the owner's device hands sharing changes to
+    // the server, the executor tab reports their state, every tab lists them
+    // when its share panel opens. The receipt sweep runs in the reconcile worker.
+    const shareIntentDeps = { authService, sessionManager, shareIntentStore };
+    this.app.post(
+      "/documents/:documentId/intents",
+      createShareIntentCreateHandler(shareIntentDeps)
+    );
+    this.app.patch(
+      "/documents/:documentId/intents/:intentId",
+      createShareIntentPatchHandler(shareIntentDeps)
+    );
+    this.app.post(
+      "/documents/:documentId/intents/list",
+      createShareIntentListHandler(shareIntentDeps)
     );
     this.app.post("/flush", createFlushHandler({ authService, mongodbStore }));
     this.app.post("/list-my-documents", createListMyDocumentsHandler({ authService, mongodbStore }));
