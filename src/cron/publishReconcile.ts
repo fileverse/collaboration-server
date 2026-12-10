@@ -1,6 +1,7 @@
 import { agenda } from "./agenda.js";
 import { databaseService } from "../database/index.js";
 import publishReconcileJob from "./jobs/publishReconcileJob.js";
+import shareIntentReceiptsJob from "./jobs/shareIntentReceiptsJob.js";
 import { logger } from "../services/logger";
 
 async function graceful() {
@@ -16,7 +17,11 @@ async function graceful() {
     await databaseService.connect();
     await agenda.start();
     await publishReconcileJob.setupJob();
-    logger.info("publish-reconcile worker started");
+    // Share intent receipt sweep (TEC-3404 P1): state only, the owner's tab
+    // pulls it. Skips itself, with an error in the log, when its env is unset;
+    // the publish reconcile job above runs either way.
+    const sweep = await shareIntentReceiptsJob.setupJob();
+    logger.info(`publish-reconcile worker started (share intent sweep: ${sweep ? "on" : "off"})`);
   } catch (err) {
     logger.error(err);
     await graceful();

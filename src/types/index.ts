@@ -354,6 +354,31 @@ export interface ServerToClientEvents {
   "/document/wire_format": (data: WireFormatPayload) => void;
 }
 
+// Wire shape of a share intent, as the routes return it.
+export interface ShareIntentRecord {
+  id: string;
+  documentId: string;
+  seq: number;
+  kind:
+    | "add"
+    | "roleUp"
+    | "attachGroup"
+    | "widenAudience"
+    | "workspaceOn"
+    | "remove"
+    | "roleDown"
+    | "detachGroup"
+    | "narrowAudience";
+  delta: string;
+  baseGateHash: string | null;
+  state: "queued" | "admitted" | "anchoring" | "anchored" | "settled" | "failed" | "superseded";
+  /** the ERC-4337 user-operation hash the device got from the bundler on send */
+  userOpHash: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface InterServerEvents {
   ping: () => void;
 }
@@ -437,6 +462,8 @@ export interface ServerConfig {
   };
   gate: {
     did: string | undefined;
+    /** the gate's base URL, for the reconcile worker's post-anchor calls (P2) */
+    url: string | undefined;
   };
   collaborator: { factoryAddress?: string };
   rateLimit: {
@@ -457,11 +484,34 @@ export interface ServerConfig {
   };
   agenda: {
     concurrency: number;
+    /** one run's hold on a job's lock, above the sweep's worst pass */
+    lockLifetimeMs: number;
   };
   webhook: {
     apiKey?: string;
   };
   wireFormat: {
     target: WireFormat;
+  };
+  /** ERC-4337 bundler JSON-RPC URL (with its key) the receipt sweep asks; unset disables the sweep */
+  bundlerRpcUrl?: string;
+  shareIntents: {
+    /** Agenda interval of the receipt sweep */
+    receiptInterval: string;
+    /** an anchoring intent younger than this is left to its executor */
+    receiptMinAgeMs: number;
+    batchSize: number;
+    /** per bundler read */
+    bundlerTimeoutMs: number;
+    /** per gate call from the worker */
+    gateTimeoutMs: number;
+    /** transient gate failures a post-anchor call may hit before the intent fails */
+    postAnchorMaxAttempts: number;
+    /** the longest wait between two post-anchor attempts on one row */
+    postAnchorMaxBackoffMs: number;
+    /** a device's hold on a row it admitted */
+    leaseMs: number;
+    /** how long a settled intent stays listed before Mongo expires it */
+    settledTtlSeconds: number;
   };
 }
