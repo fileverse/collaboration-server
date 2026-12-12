@@ -6,6 +6,7 @@ import type { MongoDBStore } from "./mongodb-store";
 import { getRoomName } from "./socket-handlers";
 import { Hex, isAddress } from "viem";
 import { getPortalOwnerAddress, bustOwnerDidCacheForPortal } from "../utils/contract";
+import { collaboratorModeOn, getCollaboratorProxy, readPortalOwner } from "../utils/collaborator";
 import { logger } from "./logger";
 
 // Duplicated from socket-handlers.ts (not exported there); keep in sync if that changes.
@@ -61,6 +62,7 @@ export function createCollabJoinEnabledHandler(deps: OwnerOpDeps, io: AppServer)
       boundOwnerDid: session.ownerDid ?? null,
       identityToken,
       ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+      roomPortal: session.portalAddress,
     });
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
@@ -115,6 +117,7 @@ export function createWorkspaceEditTierHandler(deps: OwnerOpDeps, io: AppServer)
       boundOwnerDid: session.ownerDid ?? null,
       identityToken,
       ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+      roomPortal: session.portalAddress,
     });
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
@@ -171,6 +174,7 @@ export function createEvictEditActorsHandler(
       boundOwnerDid: session.ownerDid ?? null,
       identityToken,
       ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+      roomPortal: session.portalAddress,
     });
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
@@ -271,6 +275,7 @@ export function createDeleteDocumentHandler(deps: {
       boundOwnerIdentityDid: session.ownerIdentityDid ?? null,
       boundOwnerDid: session.ownerDid ?? null,
       identityToken, ownerToken, ownerAddress, portalAddress,
+      roomPortal: session.portalAddress,
     });
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
@@ -313,7 +318,7 @@ export function createRotationRecordHandler(deps: {
   return async (req: Request, res: Response): Promise<void> => {
     try {
       const documentId = req.params.documentId;
-      const { sessionDid, identityToken } = req.body || {};
+      const { sessionDid, identityToken, ownerToken, ownerAddress } = req.body || {};
       if (typeof sessionDid !== "string" || !sessionDid) {
         res.status(400).json({ error: "sessionDid is required" });
         return;
@@ -328,6 +333,9 @@ export function createRotationRecordHandler(deps: {
         boundOwnerIdentityDid: rotation.ownerIdentityDid,
         boundOwnerDid: rotation.ownerDid,
         identityToken,
+        ownerToken,
+        ownerAddress,
+        roomPortal: rotation.portalAddress,
       });
       if (!authorized) {
         res.status(403).json({ error: "Not the document owner" });
@@ -383,7 +391,7 @@ export function createShareContextHandler(deps: {
 
 export function createEvictWorkspaceMemberHandler(
   deps: {
-    authService: Pick<AuthService, "verifyOwnerToken">;
+    authService: Pick<AuthService, "verifyOwnerToken" | "isLocallyValid">;
     sessionManager: Pick<SessionManager, "getNonTerminatedSessionsForPortal">;
   },
   io: AppServer
@@ -408,11 +416,28 @@ export function createEvictWorkspaceMemberHandler(
       return;
     }
 
+    // A token that fails locally causes no chain read.
+    if (collaboratorModeOn() && !(await deps.authService.isLocallyValid(ownerToken))) {
+      res.status(403).json({ error: "Owner token verification failed" });
+      return;
+    }
+
     // Owner-only: the presented address must BE the portal creator
     // (Portal.owner() = the workspace Admin Sub-Agent). collaboratorKeys(MSA)
     // is the shared member DID every member can sign for — it lives at a
     // different address and never passes this gate.
-    const portalOwner = await getPortalOwnerAddress(portalAddress);
+    let portalOwner: string | null;
+    try {
+      // A Collaborator Portal's owner is read fresh on the Collaborator client; a failed read refuses.
+      const proxy = await getCollaboratorProxy(portalAddress, { fresh: true });
+      portalOwner = proxy
+        ? ((await readPortalOwner(portalAddress, { fresh: true, address: ownerAddress }))?.address ?? null)
+        : await getPortalOwnerAddress(portalAddress);
+    } catch (error) {
+      logger.warn({ err: error, portalAddress }, "Portal owner lookup failed");
+      res.status(500).json({ error: "Portal lookup failed" });
+      return;
+    }
     if (!portalOwner || portalOwner.toLowerCase() !== String(ownerAddress).toLowerCase()) {
       res.status(403).json({ error: "Not the portal owner" });
       return;

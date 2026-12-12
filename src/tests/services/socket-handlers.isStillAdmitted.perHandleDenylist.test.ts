@@ -13,6 +13,12 @@
 // survivor's handle is never evicted, so it can never be floor-kicked, in any rotation window.
 // See docs/architecture/edit-permission.md (roomKey rotation / make-before-break cutover).
 import { describe, it, expect, vi, beforeEach } from "vitest";
+
+vi.mock("../../utils/collaborator", () => ({
+  getCollaboratorRoom: vi.fn().mockResolvedValue(null),
+  isRoomOwner: vi.fn(),
+  resolveCollaboratorDid: vi.fn(),
+}));
 import { isStillAdmitted, resolveEditAdmission } from "../../services/socket-handlers";
 import type { AppSocket, SocketData } from "../../types/index";
 import type { SocketHandlerDeps } from "../../services/socket-handlers.deps";

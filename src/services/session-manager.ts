@@ -221,18 +221,20 @@ export class SessionManager {
         payload: string;
         ownerDid: string;
         ownerIdentityDid: string | null;
+        portalAddress: string | null;
       }
     | undefined
   > {
     const row = await SessionModel.findOne(
       { documentId, sessionDid, rotatedTo: { $exists: true } },
-      { rotatedTo: 1, rotationEpoch: 1, rotationPayload: 1, ownerDid: 1, ownerIdentityDid: 1 }
+      { rotatedTo: 1, rotationEpoch: 1, rotationPayload: 1, ownerDid: 1, ownerIdentityDid: 1, portalAddress: 1 }
     ).lean<{
       rotatedTo?: string;
       rotationEpoch?: number;
       rotationPayload?: string;
       ownerDid: string;
       ownerIdentityDid?: string | null;
+      portalAddress?: string | null;
     }>();
     if (!row?.rotatedTo || typeof row.rotationEpoch !== "number" || !row.rotationPayload) {
       return undefined;
@@ -243,6 +245,7 @@ export class SessionManager {
       payload: row.rotationPayload,
       ownerDid: row.ownerDid,
       ownerIdentityDid: row.ownerIdentityDid ?? null,
+      portalAddress: row.portalAddress ?? null,
     };
   }
 

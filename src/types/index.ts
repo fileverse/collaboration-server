@@ -28,6 +28,8 @@ export interface DocumentUpdate {
   // seq > floorSeq (NOT > the snapshot's own seq) so a concurrent writer's update that
   // the snapshot author never applied is still re-served instead of orphaned.
   floorSeq?: number | null;
+  /** The agent whose socket sent this update; stored only, never served. */
+  agentAddress?: string;
 }
 
 export interface DocumentCommit {
@@ -383,14 +385,23 @@ export interface InterServerEvents {
   ping: () => void;
 }
 
+export interface CollaboratorRoom {
+  proxy: `0x${string}`;
+  portal: `0x${string}`;
+  /** The file's name on the Portal (its appFileId). */
+  onChainName: string;
+  /** The DID pinned on the document at its first owner bind. */
+  creatorDid: string | null;
+}
+
 export interface SocketData {
   documentId: string;
   sessionDid: string;
   role: "owner" | "editor";
   authenticated: boolean;
   appType: AppType;
-  rail?: "gp" | "workspace" | "public";
-  railKind?: "gp-actor" | "workspace" | "public";
+  rail?: "gp" | "workspace" | "creator-agent" | "public";
+  railKind?: "gp-actor" | "workspace" | "creator-agent" | "public";
   actorHandle?: string;
   actorIdentityDid?: string;
   editEpoch?: number;
@@ -399,6 +410,10 @@ export interface SocketData {
    *  room has a bound owner identity — legacy dsheet rooms keep legacy semantics). */
   editPlaneEnforced?: boolean;
   wireFormats?: WireFormat[];
+  /** A Collaborator room's caller, for the rechecks on open sockets. */
+  workspace?: CollaboratorRoom & { did: string; address: string };
+  /** The caller's agent address, lowercased, when an agent joined; stamped on its update rows. */
+  agentAddress?: string;
 }
 
 // ***************************************
@@ -454,6 +469,7 @@ export interface ServerConfig {
     /** the gate's base URL, for the reconcile worker's post-anchor calls (P2) */
     url: string | undefined;
   };
+  collaborator: { factoryAddress?: string };
   rateLimit: {
     windowMs: number;
     max: number;

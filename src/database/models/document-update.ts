@@ -13,6 +13,7 @@ interface IDocumentUpdate extends MongooseDocument {
   seq: number;
   publishedMarker: string | null;
   floorSeq: number | null;
+  agentAddress?: string;
 }
 
 const DocumentUpdateSchema = new Schema<IDocumentUpdate>({
@@ -30,6 +31,8 @@ const DocumentUpdateSchema = new Schema<IDocumentUpdate>({
   publishedMarker: { type: String, default: null },
   // Snapshot rows only: the author's contiguous floor this snapshot is complete up to.
   floorSeq: { type: Number, default: null },
+  // Set only on updates an agent's socket sent.
+  agentAddress: { type: String },
 });
 
 // Unique only on seq-bearing rows: legacy rows predate seq, so excluding them lets

@@ -1,4 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+vi.mock("../../utils/collaborator", () => ({
+  getCollaboratorRoom: vi.fn().mockResolvedValue(null),
+  isRoomOwner: vi.fn(),
+  resolveCollaboratorDid: vi.fn(),
+}));
 import { handleAuth, getRoomName } from "../../services/socket-handlers";
 import { AppServer, AppSocket, AuthArgs, ErrorCode } from "../../types";
 import type { SocketHandlerDeps } from "../../services/socket-handlers.deps";
@@ -274,6 +280,23 @@ describe("handleAuth", () => {
         appType: "ddoc",
       });
       expect(fakeSessionManager.createSession).toHaveBeenCalled();
+      expect(callback).toHaveBeenCalledWith(
+        expect.objectContaining({ status: true, statusCode: 200 })
+      );
+    });
+
+    it("(f) a legacy create is not refused when the pin holds another ownerDid (a pre-rotation shared DID)", async () => {
+      ownerBindHappyPath();
+      fakeMongoDBStore.pinDocumentPortalIfAbsent.mockResolvedValueOnce({
+        portalAddress: pinArgs.contractAddress,
+        ownerDid: "pre-rotation-shared-did",
+      });
+      const callback = vi.fn();
+
+      await handleAuth(deps, createFakeIO(), createFakeSocket(), pinArgs, callback);
+
+      expect(fakeMongoDBStore.pinDocumentPortalIfAbsent.mock.calls[0][0]).not.toHaveProperty("expectedOwnerDid");
+      expect(fakeSessionManager.createSession).toHaveBeenCalledWith(expect.objectContaining({ ownerDid: "owner-did" }));
       expect(callback).toHaveBeenCalledWith(
         expect.objectContaining({ status: true, statusCode: 200 })
       );

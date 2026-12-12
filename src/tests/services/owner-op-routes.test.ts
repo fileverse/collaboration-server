@@ -4,10 +4,19 @@ import { createMirrorReadHandler, createEvictWorkspaceMemberHandler, createEvict
 import { createShareContextHandler } from "../../services/owner-op-routes";
 import { getRoomName } from "../../services/socket-handlers";
 import { getPortalOwnerAddress, bustOwnerDidCacheForPortal } from "../../utils/contract";
+import { collaboratorModeOn, getCollaboratorProxy, readPortalOwner } from "../../utils/collaborator";
 
 vi.mock("../../utils/contract", () => ({
   getPortalOwnerAddress: vi.fn(),
   bustOwnerDidCacheForPortal: vi.fn(),
+}));
+vi.mock("../../utils/collaborator", () => ({
+  collaboratorModeOn: vi.fn(),
+  getCollaboratorProxy: vi.fn(),
+  readPortalOwner: vi.fn(),
+  getCollaboratorRoom: vi.fn(),
+  isRoomOwner: vi.fn(),
+  resolveCollaboratorDid: vi.fn(),
 }));
 
 function res() {
@@ -256,6 +265,15 @@ describe("DELETE /documents/:id", () => {
     expect(deps.mongodbStore.tombstoneDocument).not.toHaveBeenCalled();
   });
 
+  it("passes the session's Portal as roomPortal, not the body's", async () => {
+    deps.sessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", ownerIdentityDid: "oid", portalAddress: "0xroom" });
+    deps.authService.verifyOwnerOp.mockResolvedValue(false);
+    await createDeleteDocumentHandler(deps)(
+      { params: { documentId: "d" }, body: { sessionDid: "s", portalAddress: "0xbody" } } as any, res()
+    );
+    expect(deps.authService.verifyOwnerOp).toHaveBeenCalledWith(expect.objectContaining({ roomPortal: "0xroom" }));
+  });
+
   it("tombstones (never purges) for the two-proof owner", async () => {
     deps.sessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", ownerIdentityDid: "oid" });
     deps.authService.verifyOwnerOp.mockResolvedValue(true);
@@ -343,11 +361,91 @@ describe("createEvictWorkspaceMemberHandler", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     deps = {
-      authService: { verifyOwnerToken: vi.fn() },
+      authService: { verifyOwnerToken: vi.fn(), isLocallyValid: vi.fn().mockResolvedValue(true) },
       sessionManager: { getNonTerminatedSessionsForPortal: vi.fn().mockResolvedValue([]) },
     };
     io = { in: vi.fn(() => ({ fetchSockets: vi.fn().mockResolvedValue([]) })) };
     (getPortalOwnerAddress as any).mockResolvedValue(ownerAddress);
+    vi.mocked(getCollaboratorProxy).mockResolvedValue(null);
+    vi.mocked(collaboratorModeOn).mockReturnValue(false);
+  });
+
+  const evict = (r: any) =>
+    createEvictWorkspaceMemberHandler(deps, io)(
+      { params: { portalAddress }, body: { memberIdentityDid: "did:key:member", ownerToken: "tok", ownerAddress } } as any,
+      r
+    );
+
+  it("keeps the cached owner read on a Portal without a proxy", async () => {
+    deps.authService.verifyOwnerToken.mockResolvedValue("did:key:owner");
+    await evict(res());
+    expect(getCollaboratorProxy).toHaveBeenCalledWith(portalAddress, { fresh: true });
+    expect((getPortalOwnerAddress as any).mock.calls).toEqual([[portalAddress]]);
+  });
+
+  it("makes no local check with the factory unset", async () => {
+    deps.authService.verifyOwnerToken.mockResolvedValue("did:key:owner");
+    await evict(res());
+    expect(deps.authService.isLocallyValid).not.toHaveBeenCalled();
+  });
+
+  describe("on a Collaborator Portal", () => {
+    beforeEach(() => {
+      vi.mocked(collaboratorModeOn).mockReturnValue(true);
+      vi.mocked(getCollaboratorProxy).mockResolvedValue("0x0000000000000000000000000000000000000Bb1");
+    });
+
+    it("refuses a token that fails locally before any chain read", async () => {
+      deps.authService.isLocallyValid.mockResolvedValue(false);
+      const r = res();
+      await evict(r);
+      expect(deps.authService.isLocallyValid).toHaveBeenCalledWith("tok");
+      expect(r.status).toHaveBeenCalledWith(403);
+      expect(r.json).toHaveBeenCalledWith({ error: "Owner token verification failed" });
+      expect(getCollaboratorProxy).not.toHaveBeenCalled();
+      expect(readPortalOwner).not.toHaveBeenCalled();
+      expect(getPortalOwnerAddress).not.toHaveBeenCalled();
+      expect(deps.authService.verifyOwnerToken).not.toHaveBeenCalled();
+    });
+
+    it("reads the owner fresh on the Collaborator client", async () => {
+      vi.mocked(readPortalOwner).mockResolvedValue({ address: ownerAddress, did: "did:key:owner" });
+      deps.authService.verifyOwnerToken.mockResolvedValue("did:key:owner");
+      const r = res();
+      await evict(r);
+      expect(readPortalOwner).toHaveBeenCalledWith(portalAddress, { fresh: true, address: ownerAddress });
+      expect(getPortalOwnerAddress).not.toHaveBeenCalled();
+      expect(r.status).toHaveBeenCalledWith(200);
+    });
+
+    it("refuses an address that is not the owner", async () => {
+      vi.mocked(readPortalOwner).mockResolvedValue(null);
+      const r = res();
+      await evict(r);
+      expect(r.status).toHaveBeenCalledWith(403);
+      expect(r.json).toHaveBeenCalledWith({ error: "Not the portal owner" });
+      expect(deps.authService.verifyOwnerToken).not.toHaveBeenCalled();
+    });
+
+    it("refuses when the owner read fails", async () => {
+      vi.mocked(readPortalOwner).mockRejectedValue(new Error("rpc down"));
+      const r = res();
+      await evict(r);
+      expect(r.status).toHaveBeenCalledWith(500);
+      expect(deps.authService.verifyOwnerToken).not.toHaveBeenCalled();
+      expect(deps.sessionManager.getNonTerminatedSessionsForPortal).not.toHaveBeenCalled();
+    });
+  });
+
+  it("refuses without reading the owner when the Portal's mode can't be read", async () => {
+    vi.mocked(getCollaboratorProxy).mockRejectedValue(new Error("rpc down"));
+    const r = res();
+    await evict(r);
+    expect(r.status).toHaveBeenCalledWith(500);
+    expect(getPortalOwnerAddress).not.toHaveBeenCalled();
+    expect(readPortalOwner).not.toHaveBeenCalled();
+    expect(deps.authService.verifyOwnerToken).not.toHaveBeenCalled();
+    expect(deps.sessionManager.getNonTerminatedSessionsForPortal).not.toHaveBeenCalled();
   });
 
   it("drops only sockets whose actorIdentityDid matches, across all portal sessions", async () => {
