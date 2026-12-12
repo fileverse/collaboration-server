@@ -30,7 +30,7 @@ import { authService } from "./auth";
 import { mongodbStore, SessionTerminatedError, acceptedDdocId } from "./mongodb-store";
 import { sessionManager } from "./session-manager";
 import { rotationCoordinator } from "./rotation-coordinator";
-import { Hex, isAddress } from "viem";
+import { Hex, isAddress, zeroAddress } from "viem";
 import type { SocketHandlerDeps } from "./socket-handlers.deps";
 import { config } from "../config";
 import { timeAck } from "./perf-metrics";
@@ -302,13 +302,14 @@ export async function handleAuth(
     let sessionType: "new" | "existing";
     let roomInfo: string | undefined;
     let resolvedAppType: AppType;
-    let rail: "gp" | "workspace" | "public" | undefined = undefined;
-    let railKind: "gp-actor" | "workspace" | "public" | undefined = undefined;
+    let rail: "gp" | "workspace" | "creator-agent" | "public" | undefined = undefined;
+    let railKind: "gp-actor" | "workspace" | "creator-agent" | "public" | undefined = undefined;
     let actorHandle: string | undefined = undefined;
     let admittedEditEpoch: number | undefined = undefined;
     let provenIdentityDid: string | null = null;
     let editPlaneEnforced: boolean;
     let workspace: SocketData["workspace"];
+    let agentAddress: string | undefined = undefined;
 
     // joinOnly is strictly privilege-reducing: never create or bind a room on behalf of
     // a joiner. A workspace member's valid SHARED ownerToken would otherwise create the
@@ -645,6 +646,7 @@ export async function handleAuth(
           ));
         role = isOwner ? "owner" : "editor";
         if (caller) workspace = { ...room, did: caller.did, address: String(args.ownerAddress).toLowerCase() };
+        if (caller?.kind === "agent") agentAddress = String(args.ownerAddress).toLowerCase();
       }
 
       // Captured pre-cap: whatever role resolution (above) already decided is "owner" —
@@ -734,6 +736,18 @@ export async function handleAuth(
           rail = "workspace";
           railKind = "workspace";
           actorHandle = args.ownerAddress?.toLowerCase();
+        } else if (
+          // A member's own agent on the doc that member created; a failed read falls through to link editing.
+          room &&
+          caller?.kind === "agent" &&
+          (await isCreatorAgent(room, caller.did, String(args.ownerAddress), { fresh: true }).catch((err) => {
+            logger.warn({ err, documentId }, "collaborator-creator-agent-check-failed");
+            return false;
+          }))
+        ) {
+          rail = "creator-agent";
+          railKind = "creator-agent";
+          actorHandle = args.ownerAddress?.toLowerCase();
         } else {
           // Read fresh from Mongo (an HTTP process can flip this; the in-memory copy may be
           // stale). Only an explicit `true` opens a ddoc room to a non-GP, non-workspace bearer.
@@ -817,6 +831,7 @@ export async function handleAuth(
     socket.data.editEpoch = admittedEditEpoch;
     socket.data.editPlaneEnforced = editPlaneEnforced;
     socket.data.workspace = workspace;
+    socket.data.agentAddress = agentAddress;
     socket.data.wireFormats = wireFormats;
 
     // Join the Socket.IO room
@@ -938,6 +953,27 @@ export async function resolveEditAdmission(
   return { ok: true, editHandle: gp.editHandle, epoch: gp.epoch };
 }
 
+// The room's recorded creator is an active member with no agent, and the caller is that member's active agent.
+async function isCreatorAgent(
+  room: CollaboratorRoom,
+  agentDid: string,
+  agentAddress: string,
+  opts: { fresh?: boolean } = {}
+): Promise<boolean> {
+  if (!room.creatorDid) return false;
+  const [agent, creator] = await Promise.all([
+    resolveCollaboratorDid(room.proxy, agentDid, opts),
+    resolveCollaboratorDid(room.proxy, room.creatorDid, opts),
+  ]);
+  return (
+    agent.agent !== zeroAddress &&
+    holdsActiveDid(agent, agentAddress) &&
+    creator.active &&
+    creator.agent === zeroAddress &&
+    agent.member.toLowerCase() === creator.member.toLowerCase()
+  );
+}
+
 // Every enforced non-owner is rechecked per op, and so is a Collaborator room's owner.
 function needsAdmitRecheck(socket: AppSocket): boolean {
   return (
@@ -977,6 +1013,13 @@ export async function isStillAdmitted(socket: AppSocket, deps: SocketHandlerDeps
         logger.warn({ err, documentId }, "collaborator-did-recheck-failed");
         return false;
       });
+  }
+  if (rail === "creator-agent") {
+    if (!workspace) return false;
+    return isCreatorAgent(workspace, workspace.did, workspace.address).catch((err) => {
+      logger.warn({ err, documentId }, "collaborator-creator-agent-recheck-failed");
+      return false;
+    });
   }
   return (await deps.sessionManager.getCollabJoinEnabled(documentId, sessionDid)) === true;
 }
@@ -1070,6 +1113,7 @@ export async function handleDocumentUpdate(
         commitCid: null,
         createdAt,
         sessionDid,
+        ...(socket.data.agentAddress ? { agentAddress: socket.data.agentAddress } : {}),
       });
     } catch (err) {
       if (err instanceof SessionTerminatedError) {

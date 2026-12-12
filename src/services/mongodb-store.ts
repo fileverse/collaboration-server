@@ -62,6 +62,7 @@ export class MongoDBStore {
         // Server-authoritative: the session row decides which app owns this stream —
         // an HTTP caller (e.g. /flush) has no trustworthy claim of its own.
         appType: session.appType ?? "ddoc",
+        ...(update.agentAddress ? { agentAddress: update.agentAddress } : {}),
       });
 
       await mongoUpdate.save();

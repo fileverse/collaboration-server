@@ -28,6 +28,8 @@ export interface DocumentUpdate {
   // seq > floorSeq (NOT > the snapshot's own seq) so a concurrent writer's update that
   // the snapshot author never applied is still re-served instead of orphaned.
   floorSeq?: number | null;
+  /** The agent whose socket sent this update; stored only, never served. */
+  agentAddress?: string;
 }
 
 export interface DocumentCommit {
@@ -398,8 +400,8 @@ export interface SocketData {
   role: "owner" | "editor";
   authenticated: boolean;
   appType: AppType;
-  rail?: "gp" | "workspace" | "public";
-  railKind?: "gp-actor" | "workspace" | "public";
+  rail?: "gp" | "workspace" | "creator-agent" | "public";
+  railKind?: "gp-actor" | "workspace" | "creator-agent" | "public";
   actorHandle?: string;
   actorIdentityDid?: string;
   editEpoch?: number;
@@ -410,6 +412,8 @@ export interface SocketData {
   wireFormats?: WireFormat[];
   /** A Collaborator room's caller, for the rechecks on open sockets. */
   workspace?: CollaboratorRoom & { did: string; address: string };
+  /** The caller's agent address, lowercased, when an agent joined; stamped on its update rows. */
+  agentAddress?: string;
 }
 
 // ***************************************

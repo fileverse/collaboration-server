@@ -23,6 +23,8 @@ import type { SocketHandlerDeps } from "../../services/socket-handlers.deps";
 const PORTAL = "0x00000000000000000000000000000000000000a1";
 const OTHER_PORTAL = "0x00000000000000000000000000000000000000b2";
 const MEMBER = "0x0000000000000000000000000000000000000a11";
+const OTHER_MEMBER = "0x0000000000000000000000000000000000000a33";
+const AGENT = "0x0000000000000000000000000000000000000a22";
 const ZERO = "0x0000000000000000000000000000000000000000";
 const ROOM = {
   proxy: "0x0000000000000000000000000000000000000Bb1",
@@ -59,6 +61,7 @@ const mongodbStore = {
   pinDocumentPortalIfAbsent: vi.fn(),
   createCommit: vi.fn(),
   upsertDocumentMeta: vi.fn(),
+  createUpdate: vi.fn(),
 };
 const deps = { authService, sessionManager, mongodbStore } as unknown as SocketHandlerDeps;
 const io = {
@@ -186,6 +189,82 @@ describe("joining a Collaborator room", () => {
     expect(socket.data.rail).toBe("public");
     expect(authService.verifyOwnerToken).not.toHaveBeenCalled();
     expect(sessionManager.updateSessionOwnerDid).not.toHaveBeenCalled();
+  });
+});
+
+type Holder = { member: string; agent: string; active: boolean };
+const holders = (byDid: Record<string, Holder>) =>
+  resolveCollaboratorDid.mockImplementation(
+    async (_proxy: string, did: string) => byDid[did] ?? { member: ZERO, agent: ZERO, active: false }
+  );
+const creatorsAgent: Record<string, Holder> = {
+  "did:key:zAgent": { member: MEMBER, agent: AGENT, active: true },
+  "did:key:zCreator": { member: MEMBER, agent: ZERO, active: true },
+};
+
+describe("the creator's own agent in a Collaborator room", () => {
+  const agentArgs = (): AuthArgs => ({ ...ownerArgs(), ownerAddress: AGENT, identityToken: undefined });
+
+  beforeEach(() => {
+    sessionManager.getSession.mockResolvedValue({
+      sessionDid: "session-1",
+      ownerDid: "did:key:zCreator",
+      ownerIdentityDid: "did:key:zCreatorIdentity",
+      portalAddress: PORTAL,
+      appType: "ddoc",
+      roomInfo: "info",
+    });
+    authService.verifyWorkspaceToken.mockResolvedValue({ did: "did:key:zAgent", kind: "agent" });
+    sessionManager.getWorkspaceEditEnabled.mockResolvedValue(false);
+    sessionManager.getCollabJoinEnabled.mockResolvedValue(false);
+  });
+
+  it("seats the agent of the doc's creator as an editor on the creator-agent rail, reading both DIDs fresh", async () => {
+    holders(creatorsAgent);
+    const socket = newSocket();
+    await handleAuth(deps, io, socket, agentArgs(), vi.fn());
+    expect(socket.data.role).toBe("editor");
+    expect(socket.data.rail).toBe("creator-agent");
+    expect(socket.data.railKind).toBe("creator-agent");
+    expect(socket.data.agentAddress).toBe(AGENT.toLowerCase());
+    expect(resolveCollaboratorDid).toHaveBeenCalledWith(ROOM.proxy, "did:key:zAgent", { fresh: true });
+    expect(resolveCollaboratorDid).toHaveBeenCalledWith(ROOM.proxy, "did:key:zCreator", { fresh: true });
+    expect(isRoomOwner).not.toHaveBeenCalled();
+  });
+
+  it("refuses another member's agent", async () => {
+    holders({ ...creatorsAgent, "did:key:zAgent": { member: OTHER_MEMBER, agent: AGENT, active: true } });
+    const socket = newSocket();
+    const callback = vi.fn();
+    await handleAuth(deps, io, socket, agentArgs(), callback);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
+    expect(socket.data.rail).toBeUndefined();
+  });
+
+  it("refuses when the room has no recorded creator", async () => {
+    getCollaboratorRoom.mockResolvedValue({ ...ROOM, creatorDid: null });
+    holders(creatorsAgent);
+    const callback = vi.fn();
+    await handleAuth(deps, io, newSocket(), agentArgs(), callback);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
+    expect(resolveCollaboratorDid).not.toHaveBeenCalled();
+  });
+
+  it("refuses, and falls to link editing, when a DID can't be read", async () => {
+    resolveCollaboratorDid.mockRejectedValue(new Error("rpc down"));
+    const callback = vi.fn();
+    await handleAuth(deps, io, newSocket(), agentArgs(), callback);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
+  });
+
+  it("keeps team edit first for an agent", async () => {
+    sessionManager.getWorkspaceEditEnabled.mockResolvedValue(true);
+    holders(creatorsAgent);
+    const socket = newSocket();
+    await handleAuth(deps, io, socket, agentArgs(), vi.fn());
+    expect(socket.data.rail).toBe("workspace");
+    expect(socket.data.agentAddress).toBe(AGENT.toLowerCase());
+    expect(resolveCollaboratorDid).not.toHaveBeenCalled();
   });
 });
 
@@ -336,6 +415,43 @@ describe("isStillAdmitted in a Collaborator room", () => {
     await expect(isStillAdmitted(editor, deps)).resolves.toBe(false);
     resolveCollaboratorDid.mockRejectedValueOnce(new Error("rpc down"));
     await expect(isStillAdmitted(editor, deps)).resolves.toBe(false);
+  });
+
+  it("drops the creator's agent once it goes inactive, and fails closed on a failed read", async () => {
+    const agent = open({
+      role: "editor",
+      rail: "creator-agent",
+      railKind: "creator-agent",
+      workspace: { ...ROOM, did: "did:key:zAgent", address: AGENT.toLowerCase() },
+    });
+    holders(creatorsAgent);
+    await expect(isStillAdmitted(agent, deps)).resolves.toBe(true);
+    holders({ ...creatorsAgent, "did:key:zAgent": { member: MEMBER, agent: AGENT, active: false } });
+    await expect(isStillAdmitted(agent, deps)).resolves.toBe(false);
+    resolveCollaboratorDid.mockRejectedValue(new Error("rpc down"));
+    await expect(isStillAdmitted(agent, deps)).resolves.toBe(false);
+    expect(sessionManager.getCollabJoinEnabled).not.toHaveBeenCalled();
+  });
+});
+
+describe("the agent tag on stored updates", () => {
+  const stored = async (data: Partial<SocketData>) => {
+    sessionManager.getRuntimeSession.mockResolvedValue({ sessionDid: "session-1" });
+    mongodbStore.createUpdate.mockImplementation(async (update: object) => ({ ...update, seq: 1 }));
+    const socket = newSocket({ authenticated: true, documentId: "doc-1", sessionDid: "session-1", ...data });
+    const callback = vi.fn();
+    await handleDocumentUpdate(deps, io, socket, { documentId: "doc-1", data: "AAAA", collaborationToken: "collab" } as never, callback);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: true }));
+    expect(callback.mock.calls[0]?.[0].data).not.toHaveProperty("agentAddress");
+    return mongodbStore.createUpdate.mock.calls[0]?.[0];
+  };
+
+  it("stamps an update from an agent's socket with its address", async () => {
+    expect(await stored({ agentAddress: AGENT.toLowerCase() })).toMatchObject({ agentAddress: AGENT.toLowerCase() });
+  });
+
+  it("leaves an update from anyone else untagged", async () => {
+    expect(await stored({})).not.toHaveProperty("agentAddress");
   });
 });
 
