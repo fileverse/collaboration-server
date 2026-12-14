@@ -398,7 +398,7 @@ export function createEvictWorkspaceMemberHandler(
 ) {
   return async (req: Request, res: Response): Promise<void> => {
     const portalAddress = req.params.portalAddress as Hex;
-    const { memberIdentityDid, ownerToken, ownerAddress } = req.body || {};
+    const { memberIdentityDid, memberKey, ownerToken, ownerAddress } = req.body || {};
 
     if (
       !validateHexAddress(portalAddress, "portalAddress") ||
@@ -407,8 +407,19 @@ export function createEvictWorkspaceMemberHandler(
       res.status(400).json({ error: "Invalid portal or owner address" });
       return;
     }
-    if (typeof memberIdentityDid !== "string" || !memberIdentityDid.startsWith("did:")) {
+    if (memberIdentityDid === undefined && memberKey === undefined) {
+      res.status(400).json({ error: "memberIdentityDid or memberKey is required" });
+      return;
+    }
+    if (
+      memberIdentityDid !== undefined &&
+      (typeof memberIdentityDid !== "string" || !memberIdentityDid.startsWith("did:"))
+    ) {
       res.status(400).json({ error: "memberIdentityDid must be a DID string" });
+      return;
+    }
+    if (memberKey !== undefined && !validateHexAddress(memberKey, "memberKey")) {
+      res.status(400).json({ error: "memberKey must be an address" });
       return;
     }
     if (typeof ownerToken !== "string" || !ownerToken) {
@@ -426,10 +437,11 @@ export function createEvictWorkspaceMemberHandler(
     // (Portal.owner() = the workspace Admin Sub-Agent). collaboratorKeys(MSA)
     // is the shared member DID every member can sign for — it lives at a
     // different address and never passes this gate.
+    let proxy: Hex | null;
     let portalOwner: string | null;
     try {
       // A Collaborator Portal's owner is read fresh on the Collaborator client; a failed read refuses.
-      const proxy = await getCollaboratorProxy(portalAddress, { fresh: true });
+      proxy = await getCollaboratorProxy(portalAddress, { fresh: true });
       portalOwner = proxy
         ? ((await readPortalOwner(portalAddress, { fresh: true, address: ownerAddress }))?.address ?? null)
         : await getPortalOwnerAddress(portalAddress);
@@ -454,13 +466,17 @@ export function createEvictWorkspaceMemberHandler(
 
     bustOwnerDidCacheForPortal(portalAddress);
 
+    // A Collaborator socket carries its caller's address; a key match never reaches a rejoined person's new key.
+    const key = proxy && memberKey !== undefined ? String(memberKey).toLowerCase() : null;
     const sessions = await deps.sessionManager.getNonTerminatedSessionsForPortal(portalAddress);
     let dropped = 0;
     for (const s of sessions) {
       const roomName = getRoomName(s.documentId, s.sessionDid);
       const sockets = await io.in(roomName).fetchSockets();
       for (const sock of sockets) {
-        if (sock.data.actorIdentityDid === memberIdentityDid) {
+        const byDid = memberIdentityDid !== undefined && sock.data.actorIdentityDid === memberIdentityDid;
+        const byKey = key !== null && sock.data.workspace?.address === key;
+        if (byDid || byKey) {
           sock.disconnect(true);
           dropped++;
         }

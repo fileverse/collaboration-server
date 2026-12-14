@@ -93,6 +93,12 @@ export function registerEventHandlers(io: AppServer): void {
       server_time: Date.now(),
     });
 
+    // Awareness renews every 15 s on an open tab, so it never counts as activity.
+    socket.use(([event], next) => {
+      if (event !== "/documents/awareness") socket.data.lastOpAt = Date.now();
+      next();
+    });
+
     // Register event handlers
     socket.on("/auth", (args, callback) =>
       handleAuth(defaultDeps, io, socket, args, timeAck("/auth", args?.documentId, callback))
@@ -833,6 +839,7 @@ export async function handleAuth(
     socket.data.workspace = workspace;
     socket.data.agentAddress = agentAddress;
     socket.data.wireFormats = wireFormats;
+    socket.data.lastOpAt = Date.now();
 
     // Join the Socket.IO room
     if (args.rotationCutover && priorSessionDid && priorSessionDid !== sessionDid) {

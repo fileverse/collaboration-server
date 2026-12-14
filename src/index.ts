@@ -36,6 +36,7 @@ import {
 } from "./services/share-intent-routes";
 import { shareIntentStore } from "./services/share-intent-store";
 import { markDraining } from "./services/lifecycle";
+import { startIdleMemberCheck } from "./services/idle-member-check";
 import { createLightNode } from "@waku/sdk";
 import protobuf from "protobufjs";
 import { generateKeyPairFromSeed } from "@libp2p/crypto/keys";
@@ -66,6 +67,7 @@ class CollaborationServer {
   private io: AppServer | null = null;
   private waku: any;
   private orphanGcInterval: ReturnType<typeof setInterval> | null = null;
+  private stopIdleMemberCheck: (() => void) | null = null;
 
   constructor() {
     this.app = express();
@@ -253,6 +255,7 @@ class CollaborationServer {
 
       registerEventHandlers(this.io);
       startPerfMonitor(this.io);
+      this.stopIdleMemberCheck = startIdleMemberCheck(this.io);
 
       this.setupRoutes();
 
@@ -286,6 +289,7 @@ class CollaborationServer {
     if (this.orphanGcInterval) {
       clearInterval(this.orphanGcInterval);
     }
+    this.stopIdleMemberCheck?.();
 
     if (this.io) {
       this.io.close(() => {
