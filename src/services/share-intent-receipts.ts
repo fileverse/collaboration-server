@@ -85,7 +85,7 @@ export type FailedGrantResult = "cleared" | "retry" | "given-up" | "gone";
 export const runOnFail = async (
   row: ShareIntentWorkerRow,
   deps: {
-    store: Pick<ShareIntentStore, "clearOnFail" | "recordPostAnchorAttempt">;
+    store: Pick<ShareIntentStore, "clearOnFail" | "recordPostAnchorAttempt" | "readOwedUnenroll">;
     callGate: PostAnchorDeps["callGate"];
     maxAttempts: number;
     backoffMs?: (attempts: number) => number;
@@ -94,6 +94,11 @@ export const runOnFail = async (
 ): Promise<FailedGrantResult> => {
   const calls = row.onFail?.calls ?? [];
   for (const call of calls) {
+    // Re-read right before the call: a Retry since the pass listed this row
+    // re-admitted the member (the add reinstates them), and the unenroll it
+    // owed is void. The pass can take minutes across its batch.
+    const owed = await deps.store.readOwedUnenroll(row.documentId, row.id);
+    if (!owed) return "gone";
     const result = await deps.callGate(call);
     if (result.outcome === "ok") continue;
     // Neither can come back from /unenroll (no epoch, no reinstate check);
@@ -122,7 +127,11 @@ export const runOnFail = async (
 export const settleFailedGrants = async (deps: {
   store: Pick<
     ShareIntentStore,
-    "listFailedOwingOlderThan" | "markSwept" | "clearOnFail" | "recordPostAnchorAttempt"
+    | "listFailedOwingOlderThan"
+    | "markSwept"
+    | "clearOnFail"
+    | "recordPostAnchorAttempt"
+    | "readOwedUnenroll"
   >;
   callGate: PostAnchorDeps["callGate"];
   maxAttempts: number;

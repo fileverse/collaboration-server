@@ -204,12 +204,32 @@ export class ShareIntentStore {
     );
   }
 
-  /** The row's owed unenroll ran (or was given up on): nothing more for the worker. */
+  /**
+   * The row's owed unenroll ran (or was given up on): nothing more for the
+   * worker. Only while the row is still failed: a Retry meanwhile re-admitted
+   * the member and already cleared it, and must not be clobbered.
+   */
   async clearOnFail(documentId: string, intentId: string): Promise<void> {
     await ShareIntentModel.updateOne(
-      { _id: intentId, documentId },
+      { _id: intentId, documentId, state: "failed" },
       { $set: { onFail: null, updatedAt: Date.now() } }
     );
+  }
+
+  /**
+   * The unenroll a failed row still owes, read right before the worker makes
+   * the call: null once a Retry re-admitted the member (the add reinstates
+   * them, and a late unenroll would evict them) or the row moved on.
+   */
+  async readOwedUnenroll(
+    documentId: string,
+    intentId: string
+  ): Promise<ShareIntentPostAnchor | null> {
+    const row = (await ShareIntentModel.findOne(
+      { _id: intentId, documentId, state: "failed" },
+      { onFail: 1 }
+    ).lean()) as Pick<IShareIntent, "onFail"> | null;
+    return row?.onFail ?? null;
   }
 
   /**
@@ -295,9 +315,11 @@ export class ShareIntentStore {
     const resealed = patch.delta !== undefined && patch.state === "admitted";
     // A grant is posted by the device running the row, on an open row only.
     const granting = patch.grant !== undefined && patch.state === "admitted" && !!patch.holder;
-    // A row that handed out a grant is never closed as superseded: the member
-    // the grant let in must leave through a real cut, not a cancelled add.
-    const supersedeFilter = patch.state === "superseded" ? { grant: null } : {};
+    // A row that ever handed out a grant is never closed as superseded: the
+    // member the grant let in must leave through a real cut, not a cancelled
+    // add. `hadGrant`, not the live grant: a retried row has dropped its grant
+    // but that member may still be at the gate.
+    const supersedeFilter = patch.state === "superseded" ? { hadGrant: { $ne: true } } : {};
     const updated = await ShareIntentModel.findOneAndUpdate(
       {
         _id: intentId,
@@ -317,17 +339,19 @@ export class ShareIntentStore {
           // Retry clears the last failure and the calls staged for the run that
           // failed: the next run stages its own, at the epoch it lands on. A
           // reseal keeps them: the row stays with the run that staged them.
-          // The unenroll a failed grant owed goes too: the retry's add reinstates
-          // and re-admits that member, so a late unenroll would evict them.
           ...(patch.state === "admitted" && !resealed
             ? {
                 error: null,
                 postAnchor: null,
                 postAnchorAttempts: 0,
                 nextAttemptAt: null,
-                onFail: null,
               }
             : {}),
+          // The unenroll a failed grant owed goes on a HELD Retry only: the
+          // retry's add reinstates and re-admits that member, so a late unenroll
+          // would evict them. The sweep's requeue (no holder) keeps it: nothing
+          // re-admitted anyone, and the grant stays live on that row.
+          ...(patch.state === "admitted" && !resealed && patch.holder ? { onFail: null } : {}),
           // A final row owes the gate nothing: the staged tokens must not outlive it
           // (a settled row keeps its retention, a failed one has none).
           ...(final ? { postAnchor: null } : {}),
@@ -381,7 +405,7 @@ export class ShareIntentStore {
       // The row moved on to another send since the caller read it: not a conflict, just not ours.
       return null;
     }
-    if (patch.state === "superseded" && row.grant && allowedFrom.includes(row.state)) {
+    if (patch.state === "superseded" && row.hadGrant && allowedFrom.includes(row.state)) {
       throw new ShareIntentConflictError("intent handed out a grant and cannot be superseded");
     }
     if (
@@ -476,9 +500,14 @@ export class ShareIntentStore {
     state: Extract<ShareIntentState, "anchored" | "failed"> = "anchored"
   ): Promise<number | null> {
     const now = Date.now();
+    // A failed row keeps the error the panel shows (why the share failed);
+    // the gate's transient reason is the worker's business, not the owner's.
     const updated = await ShareIntentModel.findOneAndUpdate(
       { _id: intentId, documentId, state },
-      { $inc: { postAnchorAttempts: 1 }, $set: { error, updatedAt: now } },
+      {
+        $inc: { postAnchorAttempts: 1 },
+        $set: { updatedAt: now, ...(state === "anchored" ? { error } : {}) },
+      },
       { new: true }
     ).lean();
     if (!updated) return null;

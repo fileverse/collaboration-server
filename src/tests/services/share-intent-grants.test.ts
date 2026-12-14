@@ -146,13 +146,20 @@ describe("pending grants on the store", () => {
     });
   });
 
+  it("keeps the owed unenroll on the sweep's requeue (no holder): nothing re-admitted anyone", async () => {
+    findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted", hadGrant: true })));
+    await store.patchIntent("doc-1", "i-1", { state: "admitted", userOpHash: null, error: null });
+    expect(findOneAndUpdate.mock.calls[0][1].$set).not.toHaveProperty("onFail");
+    expect(findOneAndUpdate.mock.calls[0][1].$set).toMatchObject({ postAnchor: null });
+  });
+
   it("refuses to supersede a row with a live grant, and says why", async () => {
     findOneAndUpdate.mockReturnValue(lean(null));
     findOne.mockReturnValue(lean(row({ state: "admitted", grant, hadGrant: true })));
     await expect(
       store.patchIntent("doc-1", "i-1", { state: "superseded", holder: "tab-2" })
     ).rejects.toThrow(/handed out a grant/);
-    expect(findOneAndUpdate.mock.calls[0][0]).toMatchObject({ grant: null });
+    expect(findOneAndUpdate.mock.calls[0][0]).toMatchObject({ hadGrant: { $ne: true } });
   });
 
   it("lists live grants newest first with only their addresses", async () => {
@@ -284,6 +291,11 @@ describe("the worker's failed-grant pass", () => {
     ...over,
   });
   const store = () => ({
+    readOwedUnenroll: vi.fn(
+      async (): Promise<{ calls: (typeof unenrollCall)[] } | null> => ({
+        calls: [unenrollCall],
+      })
+    ),
     clearOnFail: vi.fn(async () => undefined),
     recordPostAnchorAttempt: vi.fn(async () => 1),
     listFailedOwingOlderThan: vi.fn(async () => [failedRow()]),
@@ -319,6 +331,15 @@ describe("the worker's failed-grant pass", () => {
     );
     expect(onGivenUp).toHaveBeenCalled();
     expect(s.clearOnFail).toHaveBeenCalledWith("doc-1", "i-1");
+  });
+
+  it("makes no call once a Retry re-admitted the member before its turn in the pass", async () => {
+    const s = store();
+    s.readOwedUnenroll.mockResolvedValue(null);
+    const callGate = vi.fn(async (): Promise<GateCallOutcome> => ({ outcome: "ok" }));
+    expect(await runOnFail(failedRow(), { store: s, callGate, maxAttempts: 3 })).toBe("gone");
+    expect(callGate).not.toHaveBeenCalled();
+    expect(s.clearOnFail).not.toHaveBeenCalled();
   });
 
   it("gives up on a rejection rather than retrying a call the gate will never take", async () => {
