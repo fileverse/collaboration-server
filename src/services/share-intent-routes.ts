@@ -116,7 +116,8 @@ const isPostAnchor = (v: unknown): v is ShareIntentPostAnchor => {
       (call.identityUcan === undefined ||
         (typeof call.identityUcan === "string" && call.identityUcan.length > 0));
     if (!tokens) return false;
-    if (call.kind === "unenroll") return true;
+    if (call.kind === "unenroll")
+      return Number.isInteger(call.reinstateSeq) && (call.reinstateSeq as number) >= 0;
     return (
       call.kind === "revoke" &&
       Number.isInteger(call.epoch) &&
@@ -261,9 +262,14 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
       if (body.onFail !== undefined) {
         const withGrant = body.grant !== undefined && isPostAnchor(body.onFail);
         const tabRanIt = body.onFail === null && body.state === "failed";
-        if (!withGrant && !tabRanIt) {
+        // A Retry: its add reinstates the member, so the calls the failed run
+        // staged are void. The executor's own re-admit of a requeued row sends
+        // no onFail and keeps them.
+        const retried = body.onFail === null && body.state === "admitted" && !!body.holder;
+        if (!withGrant && !tabRanIt && !retried) {
           res.status(400).json({
-            error: "onFail is taken with a grant, or as null with failed",
+            error:
+              "onFail is taken with a grant, as null with failed, or as null with a held admitted",
           });
           return;
         }

@@ -55,6 +55,7 @@ export const unenrollAtGate = async (call: ShareIntentUnenrollCall): Promise<Gat
       body: JSON.stringify({
         docId: call.docId,
         idHash: call.idHash,
+        reinstateSeq: call.reinstateSeq,
         ownerUcan: call.ownerUcan,
         ...(call.identityUcan ? { identityUcan: call.identityUcan } : {}),
       }),
@@ -70,6 +71,10 @@ export const unenrollAtGate = async (call: ShareIntentUnenrollCall): Promise<Gat
   if (response.ok) return { outcome: "ok" };
   const message = await gateMessage(response);
   if (response.status === 404 && message === "DOC_NOT_REGISTERED") return { outcome: "ok" };
+  // The owner re-admitted the member after this pair was staged: the gate
+  // refuses the pair, and the member is where the owner wants them.
+  if (response.status === 409 && message === "REINSTATED_SINCE")
+    return { outcome: "reinstated-since" };
   const reason = `gate /unenroll HTTP ${response.status}${message ? ` ${message}` : ""}`;
   if (response.status >= 500 || response.status === 429) return { outcome: "unavailable", reason };
   return { outcome: "rejected", reason };

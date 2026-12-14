@@ -61,6 +61,8 @@ export interface ShareIntentUnenrollCall {
   kind: "unenroll";
   docId: string;
   idHash: string;
+  /** the gate's reinstate sequence the pair is signed for; a later reinstate (Retry) refuses it */
+  reinstateSeq: number;
   ownerUcan: string;
   identityUcan?: string;
 }

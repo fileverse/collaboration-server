@@ -90,6 +90,9 @@ export const toGrantRecord = (
   postedAt: grant.postedAt,
 });
 
+/** How long a posted grant is served; the app's pendingGrant strategy keeps the same bound. */
+export const GRANT_TTL_MS = 60 * 60_000;
+
 /** Rows whose grant a recipient may still open with. */
 export const GRANT_LIVE_STATES: readonly ShareIntentState[] = ["admitted", "anchoring", "anchored"];
 
@@ -176,7 +179,15 @@ export class ShareIntentStore {
    */
   async listGrants(documentId: string): Promise<ShareIntentGrantRecord[]> {
     const rows = await ShareIntentModel.find(
-      { documentId, state: { $in: GRANT_LIVE_STATES }, grant: { $ne: null } },
+      {
+        documentId,
+        state: { $in: GRANT_LIVE_STATES },
+        grant: { $ne: null },
+        // A grant on a row nobody runs any more (the owner's tab died between
+        // the post and the send) is not served for ever; the app applies the
+        // same shelf life on its side.
+        "grant.postedAt": { $gt: Date.now() - GRANT_TTL_MS },
+      },
       { _id: 1, grant: 1, seq: 1 }
     )
       .sort({ seq: -1 })
@@ -350,11 +361,16 @@ export class ShareIntentStore {
                 nextAttemptAt: null,
               }
             : {}),
-          // The unenroll a failed grant owed goes on a HELD Retry only: the
-          // retry's add reinstates and re-admits that member, so a late unenroll
-          // would evict them. The sweep's requeue (no holder) keeps it: nothing
-          // re-admitted anyone, and the grant stays live on that row.
-          ...(patch.state === "admitted" && !resealed && patch.holder ? { onFail: null } : {}),
+          // The unenroll a failed grant owed goes only when the caller says so:
+          // a Retry sends `onFail: null` with its re-admit, since its add
+          // reinstates that member and a late unenroll would evict them. The
+          // executor's re-admit of a row the sweep requeued sends no onFail,
+          // and the sweep's requeue itself has no holder: both keep it, with
+          // the grant still live on that row, so a run that fails before it
+          // posts a fresh grant still owes the drop.
+          ...(patch.state === "admitted" && !resealed && patch.holder && patch.onFail === null
+            ? { onFail: null }
+            : {}),
           // A final row owes the gate nothing: the staged tokens must not outlive it
           // (a settled row keeps its retention, a failed one has none).
           ...(final ? { postAnchor: null } : {}),

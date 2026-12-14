@@ -101,8 +101,9 @@ export const runOnFail = async (
     if (!owed) return "gone";
     const result = await deps.callGate(call);
     if (result.outcome === "ok") continue;
-    // Neither can come back from /unenroll (no epoch, no reinstate check);
-    // for a staged revoke they mean the member is already past this call.
+    // For a staged revoke they mean the member is already past this call;
+    // /unenroll answers reinstated-since when the owner's Retry re-admitted
+    // the member after the pair was staged (the gate refuses the pair).
     if (result.outcome === "stale-epoch" || result.outcome === "reinstated-since") continue;
     if (result.outcome === "unavailable") {
       const attempts = await deps.store.recordPostAnchorAttempt(
