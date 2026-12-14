@@ -44,7 +44,7 @@ export const runPostAnchor = async (
   for (const call of calls) {
     const result = await deps.callGate(call);
     if (result.outcome === "ok") continue;
-    if (result.outcome === "stale-epoch" && !call.addToDenylist) continue;
+    if (result.outcome === "stale-epoch" && call.kind === "revoke" && !call.addToDenylist) continue;
     // The member was re-invited after this pair was minted (a re-run of a call
     // whose answer was lost): there is nothing to cut, the call is done.
     if (result.outcome === "reinstated-since") continue;
@@ -70,6 +70,92 @@ export const runPostAnchor = async (
   }
   const settled = await deps.store.patchIntent(row.documentId, row.id, { state: "settled" });
   return settled ? "settled" : "gone";
+};
+
+export type FailedGrantResult = "cleared" | "retry" | "given-up" | "gone";
+
+/**
+ * A failed row whose grant let a member in owes the gate an unenroll (instant
+ * access). The tab runs it on failure when alive; this runs it for the rows
+ * whose tab did not. The call moves no epoch and is idempotent, so a row both
+ * ran is fine. A transient gate error waits out the backoff; a rejection or
+ * the attempt budget clears the row and is logged, since the member then
+ * stays enrolled with no voucher on chain until the owner's next cut.
+ */
+export const runOnFail = async (
+  row: ShareIntentWorkerRow,
+  deps: {
+    store: Pick<ShareIntentStore, "clearOnFail" | "recordPostAnchorAttempt">;
+    callGate: PostAnchorDeps["callGate"];
+    maxAttempts: number;
+    backoffMs?: (attempts: number) => number;
+    onGivenUp?: (row: ShareIntentWorkerRow, reason: string) => void;
+  }
+): Promise<FailedGrantResult> => {
+  const calls = row.onFail?.calls ?? [];
+  for (const call of calls) {
+    const result = await deps.callGate(call);
+    if (result.outcome === "ok") continue;
+    // Neither can come back from /unenroll (no epoch, no reinstate check);
+    // for a staged revoke they mean the member is already past this call.
+    if (result.outcome === "stale-epoch" || result.outcome === "reinstated-since") continue;
+    if (result.outcome === "unavailable") {
+      const attempts = await deps.store.recordPostAnchorAttempt(
+        row.documentId,
+        row.id,
+        result.reason,
+        deps.backoffMs,
+        "failed"
+      );
+      if (attempts === null) return "gone";
+      if (attempts < deps.maxAttempts) return "retry";
+    }
+    deps.onGivenUp?.(row, result.reason);
+    await deps.store.clearOnFail(row.documentId, row.id);
+    return "given-up";
+  }
+  await deps.store.clearOnFail(row.documentId, row.id);
+  return "cleared";
+};
+
+/** The failed-grant pass: rows left `failed` with an unenroll owed, least recently asked first. */
+export const settleFailedGrants = async (deps: {
+  store: Pick<
+    ShareIntentStore,
+    "listFailedOwingOlderThan" | "markSwept" | "clearOnFail" | "recordPostAnchorAttempt"
+  >;
+  callGate: PostAnchorDeps["callGate"];
+  maxAttempts: number;
+  now: number;
+  minAgeMs: number;
+  maxBackoffMs?: number;
+  batchSize: number;
+  onGivenUp?: (row: ShareIntentWorkerRow, reason: string) => void;
+}): Promise<{ scanned: number; cleared: number; retried: number; givenUp: number }> => {
+  const { store, now, minAgeMs, batchSize } = deps;
+  const maxBackoffMs = deps.maxBackoffMs ?? 60 * 60 * 1000;
+  const backoffMs = (attempts: number) => postAnchorBackoffMs(attempts, minAgeMs, maxBackoffMs);
+  const candidates = await store.listFailedOwingOlderThan(now - minAgeMs, batchSize, now);
+  await store.markSwept(
+    candidates.map((c) => c.id),
+    now
+  );
+  let cleared = 0;
+  let retried = 0;
+  let givenUp = 0;
+  for (const row of candidates) {
+    const outcome = await runOnFail(row, {
+      store,
+      callGate: deps.callGate,
+      maxAttempts: deps.maxAttempts,
+      backoffMs,
+      onGivenUp: deps.onGivenUp,
+    });
+    if (outcome === "cleared") cleared++;
+    else if (outcome === "retry") retried++;
+    else if (outcome === "given-up") givenUp++;
+  }
+  return { scanned: candidates.length, cleared, retried, givenUp };
 };
 
 export const settleAnchoringIntents = async (deps: {
