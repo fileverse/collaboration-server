@@ -74,13 +74,16 @@ export const toShareIntentRecord = (
   updatedAt: row.updatedAt,
 });
 
-// What a recipient may see of a grant: the blob's address and its base. The
-// granted roles and the staged gate calls stay on the row.
+// What a recipient may see of a grant: the blob's address, its base and the
+// idHashes the row vouches for (the staged blob is the whole batch's, so a
+// recipient must only open as a member this row's onFail can drop). The roles
+// and the staged gate calls stay on the row.
 export const toGrantRecord = (
   intentId: string,
   grant: ShareIntentGrant
 ): ShareIntentGrantRecord => ({
   intentId,
+  idHashes: Object.keys(grant.grantedRoles ?? {}),
   gateCid: grant.gateCid,
   baseGateCid: grant.baseGateCid ?? null,
   contentCid: grant.contentCid ?? null,

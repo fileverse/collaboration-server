@@ -387,6 +387,8 @@ export interface ShareIntentRecord {
 // to recipients. Never the staged gate calls or their tokens.
 export interface ShareIntentGrantRecord {
   intentId: string;
+  /** the members this row vouches for: a recipient opens on this grant only as one of them */
+  idHashes: string[];
   gateCid: string;
   baseGateCid: string | null;
   contentCid: string | null;

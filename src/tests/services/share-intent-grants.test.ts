@@ -86,6 +86,7 @@ describe("pending grants on the store", () => {
     expect($set).toMatchObject({ grant, hadGrant: true, onFail: { calls: [unenrollCall] } });
     expect(out?.grant).toEqual({
       intentId: "i-1",
+      idHashes: ["h1"],
       gateCid: "bafy-staged",
       baseGateCid: "bafy-base",
       contentCid: "bafy-content",
@@ -179,6 +180,8 @@ describe("pending grants on the store", () => {
       grant: { $ne: null },
     });
     expect(grants.map((g) => g.gateCid)).toEqual(["bafy-2", "bafy-staged"]);
+    // The recipient learns which idHashes the row vouches for, never the roles.
+    expect(grants[0].idHashes).toEqual(["h1"]);
     expect(grants[0]).not.toHaveProperty("grantedRoles");
     expect(grants[0]).not.toHaveProperty("onFail");
   });
@@ -255,7 +258,14 @@ describe("GET /documents/:id/grants", () => {
     const status = vi.fn(() => ({ json }));
     const res = { status } as unknown as Response;
     const listGrants = vi.fn(async () => [
-      { intentId: "i-1", gateCid: "bafy", baseGateCid: null, contentCid: null, postedAt: 1 },
+      {
+        intentId: "i-1",
+        idHashes: ["h1"],
+        gateCid: "bafy",
+        baseGateCid: null,
+        contentCid: null,
+        postedAt: 1,
+      },
     ]);
     const isTombstoned = vi.fn(async (id: string) => id === "gone");
     const handler = createShareIntentGrantsHandler({
