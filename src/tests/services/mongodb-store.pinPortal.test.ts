@@ -89,7 +89,7 @@ describe("pinDocumentPortalIfAbsent", () => {
 
     // The caller's own portal is irrelevant to the return value — the effective
     // pin comes from the post-backfill read, which the mock stubs as "0xP1".
-    expect(result).toEqual({ portalAddress: "0xP1", ownerDid: null });
+    expect(result).toEqual({ portalAddress: "0xP1", ownerDid: null, ownerAddress: null });
   });
 
   it("legacy null-portal row: backfill runs, caller's portal wins the return (not null)", async () => {
@@ -125,7 +125,7 @@ describe("pinDocumentPortalIfAbsent", () => {
       appType: "ddoc",
     });
 
-    expect(result).toEqual({ portalAddress: null, ownerDid: null });
+    expect(result).toEqual({ portalAddress: null, ownerDid: null, ownerAddress: null });
   });
 
   describe("the effective ownerDid", () => {
@@ -150,8 +150,8 @@ describe("pinDocumentPortalIfAbsent", () => {
 
     it("returns the ownerDid it found", async () => {
       const select = row({ portalAddress: "0xP1", ownerDid: "did:key:x" });
-      await expect(pin()).resolves.toEqual({ portalAddress: "0xP1", ownerDid: "did:key:x" });
-      expect(select).toHaveBeenCalledWith("portalAddress ownerDid");
+      await expect(pin()).resolves.toEqual({ portalAddress: "0xP1", ownerDid: "did:key:x", ownerAddress: null });
+      expect(select).toHaveBeenCalledWith("portalAddress ownerDid ownerAddress");
     });
 
     it("skips the ddocId backfill when the row is pinned to another owner DID", async () => {

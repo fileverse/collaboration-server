@@ -15,6 +15,8 @@ interface IDocumentMeta extends MongooseDocument {
   onChainFileId: string | null; // on-chain fileId, captured by the reconciler at publish detection
   tombstonedAt: number | null; // set by the DeletedFile webhook; grace window runs from here
   tombstoneReason: string | null;
+  contractPinned?: boolean; // written under the Portal's Collaborator contract
+  ownerAddress?: string; // lowercased creator's member address, written with contractPinned
 }
 
 const DocumentMetaSchema = new Schema<IDocumentMeta>({
@@ -33,6 +35,8 @@ const DocumentMetaSchema = new Schema<IDocumentMeta>({
   onChainFileId: { type: String, default: null },
   tombstonedAt: { type: Number, default: null },
   tombstoneReason: { type: String, default: null },
+  contractPinned: { type: Boolean },
+  ownerAddress: { type: String },
 });
 
 // Discovery: "all docs bound to this identity / portal owner" for list-my-documents.

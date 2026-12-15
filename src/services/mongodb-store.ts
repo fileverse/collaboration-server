@@ -1,5 +1,5 @@
 import { DocumentUpdate, DocumentCommit, AppType } from "../types/index";
-import { DocumentUpdateModel, DocumentCommitModel, CounterModel, SessionModel, DocumentMetaModel, DocumentMirrorModel, DocumentEditEpochModel, DocumentWireFormatModel, ShareIntentModel } from "../database/models";
+import { DocumentUpdateModel, DocumentCommitModel, CounterModel, SessionModel, DocumentMetaModel, DocumentMirrorModel, DocumentEditEpochModel, DocumentWireFormatModel, ShareIntentModel, WorkspaceMoveRecordModel } from "../database/models";
 import { shareIntentCounterId } from "./share-intent-store";
 import { logger, perfLogger } from "./logger";
 import type { WireFormat } from "./wire-format";
@@ -26,6 +26,20 @@ export const acceptedDdocId = (documentId: string, ddocId: unknown): string | nu
   !LINK_ID_RE.test(ddocId)
     ? ddocId
     : null;
+
+export interface DocumentAnchor {
+  ddocId: string | null;
+  ownerDid: string | null;
+  ownerIdentityDid: string | null;
+  portalAddress: string | null;
+  contractPinned: boolean;
+  ownerAddress: string | null;
+}
+
+export interface MoveRecord {
+  members: Array<{ identityDid: string; member: string }>;
+  fileCountAtMove: number;
+}
 
 export class MongoDBStore {
   // Update management
@@ -321,6 +335,8 @@ export class MongoDBStore {
     appType: AppType;
     editLock: string | null;
     title: string | null;
+    contractPinned?: boolean;
+    ownerAddress?: string;
   }): Promise<void> {
     await DocumentMetaModel.findOneAndUpdate(
       { _id: meta.documentId },
@@ -331,6 +347,8 @@ export class MongoDBStore {
           portalAddress: meta.portalAddress,
           ddocId: meta.ddocId,
           appType: meta.appType,
+          ...(meta.contractPinned ? { contractPinned: true } : {}),
+          ...(meta.contractPinned && meta.ownerAddress ? { ownerAddress: meta.ownerAddress.toLowerCase() } : {}),
         },
         $set: {
           sessionDid: meta.sessionDid,
@@ -366,7 +384,11 @@ export class MongoDBStore {
     appType: AppType;
     /** When set, a row pinned to a different ownerDid gets no ddocId backfill. */
     expectedOwnerDid?: string;
-  }): Promise<{ portalAddress: string | null; ownerDid: string | null }> {
+    /** A Collaborator room's pin, written under the contract. */
+    contractPinned?: boolean;
+    /** The creator's member address, written with contractPinned. */
+    ownerAddress?: string;
+  }): Promise<{ portalAddress: string | null; ownerDid: string | null; ownerAddress: string | null }> {
     // 1. Ensure the row exists; pin all binding fields on INSERT only.
     await DocumentMetaModel.findOneAndUpdate(
       { _id: p.documentId },
@@ -380,6 +402,8 @@ export class MongoDBStore {
           isPublished: false,
           ddocId: p.ddocId,
           appType: p.appType,
+          ...(p.contractPinned ? { contractPinned: true } : {}),
+          ...(p.contractPinned && p.ownerAddress ? { ownerAddress: p.ownerAddress.toLowerCase() } : {}),
         },
       },
       { upsert: true, writeConcern: { w: "majority", j: true } }
@@ -390,7 +414,7 @@ export class MongoDBStore {
       { $set: { portalAddress: p.portalAddress } }
     );
     // 3. Read the effective pin.
-    const doc: any = await DocumentMetaModel.findById(p.documentId).select("portalAddress ownerDid").lean();
+    const doc: any = await DocumentMetaModel.findById(p.documentId).select("portalAddress ownerDid ownerAddress").lean();
     const effective: string | null = doc?.portalAddress ?? null;
     const ownerDid: string | null = doc?.ownerDid ?? null;
     const otherOwner = p.expectedOwnerDid !== undefined && ownerDid !== null && ownerDid !== p.expectedOwnerDid;
@@ -402,7 +426,7 @@ export class MongoDBStore {
         { $set: { ddocId: p.ddocId } }
       );
     }
-    return { portalAddress: effective, ownerDid };
+    return { portalAddress: effective, ownerDid, ownerAddress: doc?.ownerAddress ?? null };
   }
 
   async getDocumentMeta(
@@ -413,11 +437,66 @@ export class MongoDBStore {
     return { editLock: meta.editLock ?? null, title: meta.title ?? null };
   }
 
-  // The pinned on-chain name and first owner, for Collaborator rooms.
-  async getDocumentAnchor(documentId: string): Promise<{ ddocId: string | null; ownerDid: string | null } | null> {
-    const meta: any = await DocumentMetaModel.findById(documentId).select("ddocId ownerDid").lean();
+  // The pinned on-chain name, first owner and Portal, for Collaborator rooms.
+  async getDocumentAnchor(documentId: string): Promise<DocumentAnchor | null> {
+    const meta: any = await DocumentMetaModel.findById(documentId)
+      .select("ddocId ownerDid ownerIdentityDid portalAddress contractPinned ownerAddress")
+      .lean();
     if (!meta) return null;
-    return { ddocId: meta.ddocId ?? null, ownerDid: meta.ownerDid ?? null };
+    return {
+      ddocId: meta.ddocId ?? null,
+      ownerDid: meta.ownerDid ?? null,
+      ownerIdentityDid: meta.ownerIdentityDid ?? null,
+      portalAddress: meta.portalAddress ?? null,
+      contractPinned: meta.contractPinned === true,
+      ownerAddress: meta.ownerAddress ?? null,
+    };
+  }
+
+  async getMoveRecord(portal: string): Promise<MoveRecord | null> {
+    const row: any = await WorkspaceMoveRecordModel.findById(portal.toLowerCase())
+      .select("members fileCountAtMove")
+      .lean();
+    if (!row) return null;
+    return {
+      members: Array.isArray(row.members) ? row.members : [],
+      fileCountAtMove: Number(row.fileCountAtMove),
+    };
+  }
+
+  // Adds new identities and updates known ones, never drops one; fileCountAtMove is kept from the first write.
+  async mergeMoveRecord(
+    portal: string,
+    members: Array<{ identityDid: string; member: string }>,
+    fileCountAtMove?: number
+  ): Promise<void> {
+    const ids = members.map((m) => m.identityDid);
+    await WorkspaceMoveRecordModel.updateOne(
+      { _id: portal.toLowerCase() },
+      [
+        {
+          $set: {
+            members: {
+              $concatArrays: [
+                {
+                  $filter: {
+                    input: { $ifNull: ["$members", []] },
+                    as: "m",
+                    cond: { $not: [{ $in: ["$$m.identityDid", { $literal: ids }] }] },
+                  },
+                },
+                { $literal: members },
+              ],
+            },
+            ...(fileCountAtMove !== undefined
+              ? { fileCountAtMove: { $ifNull: ["$fileCountAtMove", { $literal: fileCountAtMove }] } }
+              : {}),
+            updatedAt: { $literal: Date.now() },
+          },
+        },
+      ],
+      { upsert: true, setDefaultsOnInsert: false, writeConcern: { w: "majority", j: true } }
+    );
   }
 
   // Wire-format lock. No row means ECIES.

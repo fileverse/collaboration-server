@@ -5,9 +5,10 @@ vi.mock("../../utils/collaborator", () => ({
   getCollaboratorProxy: vi.fn().mockResolvedValue(null),
   getCollaboratorRoom: vi.fn().mockResolvedValue(null),
   isRoomOwner: vi.fn(),
+  knownCollaboratorProxy: vi.fn().mockReturnValue(null),
   markNoProxyAuthenticated: vi.fn(),
   readPortalOwner: vi.fn(),
-  resolveCollaboratorDid: vi.fn(),
+  readCollaboratorAccount: vi.fn(),
 }));
 import { handleAuth } from "../../services/socket-handlers";
 import { createRotateSessionHandler } from "../../services/rotate-route";

@@ -17,7 +17,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 vi.mock("../../utils/collaborator", () => ({
   getCollaboratorRoom: vi.fn().mockResolvedValue(null),
   isRoomOwner: vi.fn(),
-  resolveCollaboratorDid: vi.fn(),
+  readCollaboratorAccount: vi.fn(),
 }));
 import { isStillAdmitted, resolveEditAdmission } from "../../services/socket-handlers";
 import type { AppSocket, SocketData } from "../../types/index";

@@ -6,12 +6,11 @@ import {
   getCollaboratorRoom,
   isRoomOwner,
   markNoProxyAuthenticated,
+  readCollaboratorAccount,
   readPortalOwner,
-  resolveCollaboratorDid,
 } from "../utils/collaborator";
 import type { CollaboratorRoom } from "../types/index";
-import { holdsActiveDid } from "../utils/did-holder";
-import { Hex, isAddress, zeroAddress } from "viem";
+import { Hex, isAddress } from "viem";
 import NodeCache from "node-cache";
 import { config } from "../config";
 import { logger } from "./logger";
@@ -78,7 +77,7 @@ export class AuthService {
     return typeof value === "string" && value.startsWith("did:");
   }
 
-  /** An active member or agent with its own DID and address, or the Portal owner. Never the shared DID. */
+  /** A live member or active agent whose address records the signing DID, or the Portal owner. Never the shared DID. */
   async verifyWorkspaceToken(
     token: string,
     portal: Hex,
@@ -90,9 +89,10 @@ export class AuthService {
     const did = this.claimedIssuer(token);
     if (!this.isDid(did)) return null;
     if (!(await this.ucanVerifiesAgainstOwner(token, portal, did))) return null;
-    const holder = await resolveCollaboratorDid(proxy, did, opts);
-    if (holdsActiveDid(holder, address)) {
-      return { did, kind: holder.agent === zeroAddress ? "member" : "agent" };
+    const account = await readCollaboratorAccount(proxy, address, opts);
+    if (account.did === did) {
+      if (account.member) return { did, kind: "member" };
+      if (account.agent?.active) return { did, kind: "agent" };
     }
     // Only the Portal's own owner address counts, read fresh; its key is read only on a match. A failed read throws.
     const owner = await readPortalOwner(portal, { fresh: true, address });
@@ -106,7 +106,11 @@ export class AuthService {
     try {
       const caller = await this.verifyWorkspaceToken(ownerToken, room.portal, room.proxy, ownerAddress, { fresh: true });
       if (caller === null || caller.kind === "agent") return false;
-      return await isRoomOwner(room, caller.did, { fresh: true, portalOwner: caller.kind === "portalOwner" });
+      return await isRoomOwner(
+        room,
+        { did: caller.did, address: ownerAddress },
+        { fresh: true, portalOwner: caller.kind === "portalOwner" }
+      );
     } catch (error) {
       logger.warn({ err: error, portal: room.portal, onChainName: room.onChainName }, "Collaborator owner check failed");
       return false;

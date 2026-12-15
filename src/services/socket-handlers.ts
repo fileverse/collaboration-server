@@ -30,7 +30,7 @@ import { authService } from "./auth";
 import { mongodbStore, SessionTerminatedError, acceptedDdocId } from "./mongodb-store";
 import { sessionManager } from "./session-manager";
 import { rotationCoordinator } from "./rotation-coordinator";
-import { Hex, isAddress, zeroAddress } from "viem";
+import { Hex, isAddress } from "viem";
 import type { SocketHandlerDeps } from "./socket-handlers.deps";
 import { config } from "../config";
 import { timeAck } from "./perf-metrics";
@@ -39,8 +39,18 @@ import { normalizeWireFormats, resolveWireFormat, supportsXChaCha } from "./wire
 import type { WireFormat, WireResolution } from "./wire-format";
 import { isDraining } from "./lifecycle";
 import type { WorkspaceCaller } from "./auth";
-import { collaboratorModeOn, getCollaboratorRoom, isRoomOwner, resolveCollaboratorDid } from "../utils/collaborator";
-import { holdsActiveDid } from "../utils/did-holder";
+import {
+  activeWithDid,
+  collaboratorModeOn,
+  getCollaboratorRoom,
+  isRoomOwner,
+  knownCollaboratorProxy,
+  publishedBeforeMove,
+  readCollaboratorAccount,
+  readDidOf,
+  readIsMember,
+} from "../utils/collaborator";
+import { closeMigratedSocket, legacyPortalMigrated } from "./legacy-migration";
 
 const defaultDeps: SocketHandlerDeps = {
   authService,
@@ -315,6 +325,7 @@ export async function handleAuth(
     let provenIdentityDid: string | null = null;
     let editPlaneEnforced: boolean;
     let workspace: SocketData["workspace"];
+    let legacyOwnerToken = false;
     let agentAddress: string | undefined = undefined;
 
     // joinOnly is strictly privilege-reducing: never create or bind a room on behalf of
@@ -370,13 +381,21 @@ export async function handleAuth(
         );
         if (caller && caller.kind !== "agent") {
           const bound = { ...room, creatorDid: room.creatorDid ?? caller.did };
-          if (await isRoomOwner(bound, caller.did, { fresh: true, portalOwner: caller.kind === "portalOwner" })) {
+          const address = args.ownerAddress.toLowerCase();
+          if (
+            await isRoomOwner(
+              bound,
+              { did: caller.did, address },
+              { fresh: true, portalOwner: caller.kind === "portalOwner" }
+            )
+          ) {
             ownerDid = caller.did;
-            workspace = { ...bound, did: caller.did, address: args.ownerAddress.toLowerCase() };
+            workspace = { ...bound, did: caller.did, address };
           }
         }
       } else {
         ownerDid = await authService.verifyOwnerToken(args.ownerToken, args.contractAddress, args.ownerAddress);
+        if (ownerDid && !knownCollaboratorProxy(args.contractAddress)) legacyOwnerToken = true;
       }
 
       if (!ownerDid) {
@@ -416,6 +435,20 @@ export async function handleAuth(
         });
       }
 
+      // A draft with no Portal on its pre-move anchor opens only for the identity that created it; a failed read refuses.
+      if (
+        workspace?.preMoveNoPortal &&
+        boundOwnerIdentityDid !== workspace.creatorIdentityDid &&
+        !(await publishedBeforeMove(workspace, { fresh: true }))
+      ) {
+        return callback({
+          status: false,
+          statusCode: 403,
+          error: "Document is owned by a different creator",
+          errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+        });
+      }
+
       // A rotated-away session is never revived: the upsert below would reactivate it and
       // the sweep would terminate its live successor. The owner recovers the successor's
       // roomKey from the rotation record instead.
@@ -442,7 +475,15 @@ export async function handleAuth(
         sessionDid,
         ddocId: acceptedDdocId(documentId, args.ddocId),
         appType: claimedAppType,
-        ...(workspace ? { expectedOwnerDid: ownerDid } : {}),
+        // A room created before the move keeps its old pin, which its rightful owner never matches.
+        ...(workspace
+          ? {
+              expectedOwnerDid:
+                workspace.preMove || workspace.preMoveNoPortal ? (workspace.creatorDid ?? ownerDid) : ownerDid,
+              contractPinned: true,
+              ownerAddress: workspace.address,
+            }
+          : {}),
       });
       const pinnedPortal = pinned.portalAddress;
 
@@ -458,9 +499,14 @@ export async function handleAuth(
         });
       }
 
-      // The owner check above held for this creator only; a first pin won by another DID refuses this create.
+      // The owner check above held for this creator only; a first pin won by another DID or address refuses this create.
       const pinnedOwnerDid = pinned.ownerDid ?? null;
-      if (workspace && pinnedOwnerDid !== null && pinnedOwnerDid !== workspace.creatorDid) {
+      const pinnedOwnerAddress = pinned.ownerAddress ?? null;
+      if (
+        workspace &&
+        ((pinnedOwnerDid !== null && pinnedOwnerDid !== workspace.creatorDid) ||
+          (pinnedOwnerAddress !== null && pinnedOwnerAddress !== (workspace.ownerAddress ?? workspace.address)))
+      ) {
         return callback({
           status: false,
           statusCode: 403,
@@ -468,6 +514,7 @@ export async function handleAuth(
           errorCode: ErrorCode.AUTH_TOKEN_INVALID,
         });
       }
+      if (workspace) workspace = { ...workspace, ownerAddress: pinnedOwnerAddress };
 
       // Terminate other sessions with socket notification
       const otherSessions = await sessionManager.getOtherNonTerminatedSessions(
@@ -582,6 +629,7 @@ export async function handleAuth(
           }
         } else if (modeKnown) {
           ownerDid = await authService.verifyOwnerToken(args.ownerToken, args.contractAddress, args.ownerAddress);
+          if (ownerDid && !knownCollaboratorProxy(args.contractAddress)) legacyOwnerToken = true;
         }
       }
 
@@ -644,12 +692,14 @@ export async function handleAuth(
         const isOwner =
           caller !== null &&
           caller.kind !== "agent" &&
-          (await isRoomOwner(room, caller.did, { fresh: true, portalOwner: caller.kind === "portalOwner" }).catch(
-            (err) => {
-              logger.warn({ err, documentId }, "collaborator-owner-check-failed");
-              return false;
-            }
-          ));
+          (await isRoomOwner(
+            room,
+            { did: caller.did, address: String(args.ownerAddress).toLowerCase() },
+            { fresh: true, portalOwner: caller.kind === "portalOwner" }
+          ).catch((err) => {
+            logger.warn({ err, documentId }, "collaborator-owner-check-failed");
+            return false;
+          }));
         role = isOwner ? "owner" : "editor";
         if (caller) workspace = { ...room, did: caller.did, address: String(args.ownerAddress).toLowerCase() };
         if (caller?.kind === "agent") agentAddress = String(args.ownerAddress).toLowerCase();
@@ -837,6 +887,7 @@ export async function handleAuth(
     socket.data.editEpoch = admittedEditEpoch;
     socket.data.editPlaneEnforced = editPlaneEnforced;
     socket.data.workspace = workspace;
+    socket.data.legacyPortal = !workspace && legacyOwnerToken ? (args.contractAddress ?? undefined) : undefined;
     socket.data.agentAddress = agentAddress;
     socket.data.wireFormats = wireFormats;
     socket.data.lastOpAt = Date.now();
@@ -960,25 +1011,24 @@ export async function resolveEditAdmission(
   return { ok: true, editHandle: gp.editHandle, epoch: gp.epoch };
 }
 
-// The room's recorded creator is an active member with no agent, and the caller is that member's active agent.
+// The caller is an active agent at its own address whose member created the room (the anchor's address); before the move, whose member owns the room.
 async function isCreatorAgent(
   room: CollaboratorRoom,
   agentDid: string,
   agentAddress: string,
   opts: { fresh?: boolean } = {}
 ): Promise<boolean> {
-  if (!room.creatorDid) return false;
-  const [agent, creator] = await Promise.all([
-    resolveCollaboratorDid(room.proxy, agentDid, opts),
-    resolveCollaboratorDid(room.proxy, room.creatorDid, opts),
-  ]);
-  return (
-    agent.agent !== zeroAddress &&
-    holdsActiveDid(agent, agentAddress) &&
-    creator.active &&
-    creator.agent === zeroAddress &&
-    agent.member.toLowerCase() === creator.member.toLowerCase()
-  );
+  const preMove = room.preMove || room.preMoveNoPortal;
+  if (!preMove && !room.ownerAddress) return false;
+  const account = await readCollaboratorAccount(room.proxy, agentAddress, opts);
+  if (account.did !== agentDid || !account.agent?.active) return false;
+  const member = account.agent.member;
+  if (preMove) {
+    const memberDid = await readDidOf(room.proxy, member, opts);
+    return memberDid !== "" && isRoomOwner(room, { did: memberDid, address: member }, opts);
+  }
+  if (room.ownerAddress?.toLowerCase() !== member.toLowerCase()) return false;
+  return readIsMember(room.proxy, member, opts);
 }
 
 // Every enforced non-owner is rechecked per op, and so is a Collaborator room's owner.
@@ -998,7 +1048,7 @@ export async function isStillAdmitted(socket: AppSocket, deps: SocketHandlerDeps
   const { rail, railKind, documentId, sessionDid, editEpoch, actorHandle, workspace } = socket.data;
   if (!documentId || !sessionDid) return false;
   if (workspace && socket.data.role === "owner") {
-    return isRoomOwner(workspace, workspace.did).catch((err) => {
+    return isRoomOwner(workspace, { did: workspace.did, address: workspace.address }).catch((err) => {
       logger.warn({ err, documentId }, "collaborator-owner-recheck-failed");
       return false;
     });
@@ -1014,8 +1064,8 @@ export async function isStillAdmitted(socket: AppSocket, deps: SocketHandlerDeps
   if (rail === "workspace") {
     if ((await deps.sessionManager.getWorkspaceEditEnabled(documentId, sessionDid)) !== true) return false;
     if (!workspace) return true;
-    return resolveCollaboratorDid(workspace.proxy, workspace.did)
-      .then((holder) => holdsActiveDid(holder, workspace.address))
+    return readCollaboratorAccount(workspace.proxy, workspace.address)
+      .then((account) => activeWithDid(account, workspace.did))
       .catch((err) => {
         logger.warn({ err, documentId }, "collaborator-did-recheck-failed");
         return false;
@@ -1086,6 +1136,17 @@ export async function handleDocumentUpdate(
         error: "Authentication failed",
         errorCode: ErrorCode.AUTH_TOKEN_INVALID,
       });
+    }
+
+    if (legacyPortalMigrated(socket)) {
+      callback({
+        status: false,
+        statusCode: 409,
+        error: "Workspace moved",
+        errorCode: ErrorCode.WORKSPACE_MIGRATED,
+      });
+      closeMigratedSocket(socket);
+      return;
     }
 
     if (needsAdmitRecheck(socket)) {
@@ -1598,6 +1659,9 @@ export async function handleSetDocumentMeta(
       appType: socket.data.appType,
       editLock: args.editLock,
       title: args.title,
+      // A row first written here is flagged only when it pins this owner's own contract DID, with this owner's address.
+      contractPinned: socket.data.workspace !== undefined && session.ownerDid === socket.data.workspace.did,
+      ownerAddress: socket.data.workspace?.address,
     });
 
     const roomName = getRoomName(documentId, socket.data.sessionDid);

@@ -1,13 +1,12 @@
 import NodeCache from "node-cache";
 import { getAddress, isAddress, zeroAddress, type Hex } from "viem";
 import { config } from "../config";
-import { COLLABORATOR_ABI, COLLABORATOR_FACTORY_ABI, PORTAL_OWNER_ABI } from "../abi/collaborator-abi";
+import { COLLABORATOR_ABI, COLLABORATOR_FACTORY_ABI, PORTAL_OWNER_ABI, SAFE_OWNERS_ABI } from "../abi/collaborator-abi";
 import { logger } from "../services/logger";
-import { mongodbStore } from "../services/mongodb-store";
+import { mongodbStore, type MoveRecord } from "../services/mongodb-store";
 import type { CollaboratorRoom } from "../types/index";
 import { collaboratorClient } from "./collaborator-client";
 import { PUBLISHED_CHECK_ABI } from "./contract";
-import type { DidHolder } from "./did-holder";
 
 const ACTIVE_TTL_SECONDS = 60;
 const NEGATIVE_TTL_SECONDS = 30;
@@ -15,10 +14,27 @@ const NO_PROXY_FALLBACK_SECONDS = 24 * 60 * 60;
 const answers = new NodeCache({ stdTTL: ACTIVE_TTL_SECONDS });
 // A Portal gets at most one proxy, and it never changes, so a found one is kept.
 const proxies = new Map<string, Hex>();
+// A move record is never removed, so a found one is kept; its members can grow, so it is read again after a minute.
+const moveRecords = new Map<string, { record: MoveRecord; at: number }>();
 
 type ReadOptions = { fresh?: boolean };
 /** portalOwner: this caller was proven the Portal owner earlier in the same request. */
 type RoomOwnerOptions = ReadOptions & { portalOwner?: boolean };
+/** A verified caller: the DID it signed with and the address it signed from. */
+export type RoomCaller = { did: string; address: string };
+
+export interface CollaboratorAgent {
+  member: Hex;
+  canWrite: boolean;
+  active: boolean;
+}
+
+/** What the contract records at one address; agent is read only when the address is not a live member. */
+export interface CollaboratorAccount {
+  did: string;
+  member: boolean;
+  agent: CollaboratorAgent | null;
+}
 
 let loggedBadFactory = false;
 
@@ -69,6 +85,12 @@ export const getCollaboratorProxy = async (portal: string, opts: ReadOptions = {
   return proxy;
 };
 
+/** The Portal's kept proxy, with no read; null until a read has found one. */
+export const knownCollaboratorProxy = (portal: string): Hex | null => {
+  if (!factoryAddress()) return null;
+  return proxies.get(getAddress(portal)) ?? null;
+};
+
 /** Called when a Portal with no proxy authenticated a caller; arms the outage fallback from a real zero read only. */
 export const markNoProxyAuthenticated = (portal: string): void => {
   if (!factoryAddress()) return;
@@ -77,23 +99,83 @@ export const markNoProxyAuthenticated = (portal: string): void => {
   answers.set(`noProxySeen:${key}`, true, NO_PROXY_FALLBACK_SECONDS);
 };
 
-export const resolveCollaboratorDid = async (
-  proxy: Hex,
-  did: string,
-  opts: ReadOptions = {}
-): Promise<DidHolder> => {
-  const key = `did:${proxy}:${did}`;
-  const cached = opts.fresh ? undefined : answers.get<DidHolder>(key);
-  if (cached) return cached;
-  const [member, agent, active] = await collaboratorClient.readContract({
+export const readIsMember = async (proxy: Hex, member: Hex, opts: ReadOptions = {}): Promise<boolean> => {
+  const key = `member:${proxy}:${member.toLowerCase()}`;
+  const cached = opts.fresh ? undefined : answers.get<boolean>(key);
+  if (cached !== undefined) return cached;
+  const live = await collaboratorClient.readContract({
     address: proxy,
     abi: COLLABORATOR_ABI,
-    functionName: "resolveDid",
-    args: [did],
+    functionName: "isMember",
+    args: [member],
   });
-  const holder = { member, agent, active };
-  answers.set(key, holder, active ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
-  return holder;
+  answers.set(key, live, live ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
+  return live;
+};
+
+/** The DID a member or agent registered on the contract, or "" when none. A failed read throws. */
+export const readDidOf = async (proxy: Hex, address: Hex, opts: ReadOptions = {}): Promise<string> => {
+  const key = `didOf:${proxy}:${address.toLowerCase()}`;
+  const cached = opts.fresh ? undefined : answers.get<string>(key);
+  if (cached !== undefined) return cached;
+  const did = await collaboratorClient.readContract({
+    address: proxy,
+    abi: COLLABORATOR_ABI,
+    functionName: "didOf",
+    args: [address],
+  });
+  answers.set(key, did, did ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
+  return did;
+};
+
+const readAgentOf = async (proxy: Hex, agent: Hex, opts: ReadOptions = {}): Promise<CollaboratorAgent> => {
+  const key = `agentOf:${proxy}:${agent.toLowerCase()}`;
+  const cached = opts.fresh ? undefined : answers.get<CollaboratorAgent>(key);
+  if (cached) return cached;
+  const [member, canWrite, active] = await collaboratorClient.readContract({
+    address: proxy,
+    abi: COLLABORATOR_ABI,
+    functionName: "agentOf",
+    args: [agent],
+  });
+  const read = { member, canWrite, active };
+  answers.set(key, read, active ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
+  return read;
+};
+
+/** The DID, membership and agent record at one address. A failed read throws. */
+export const readCollaboratorAccount = async (
+  proxy: Hex,
+  address: string,
+  opts: ReadOptions = {}
+): Promise<CollaboratorAccount> => {
+  const at = getAddress(address);
+  const [did, member] = await Promise.all([readDidOf(proxy, at, opts), readIsMember(proxy, at, opts)]);
+  return { did, member, agent: member ? null : await readAgentOf(proxy, at, opts) };
+};
+
+/** True when the address records this DID and is a live member or an active agent. */
+export const activeWithDid = (account: CollaboratorAccount, did: string): boolean =>
+  account.did === did && (account.member || account.agent?.active === true);
+
+/** The file's recorded creator and the agent that made it (zero when the member did). A failed read throws. */
+export const readCreatorOf = async (
+  proxy: Hex,
+  fileId: bigint,
+  opts: ReadOptions = {}
+): Promise<{ member: Hex; agent: Hex }> => {
+  const key = `creatorOf:${proxy}:${fileId}`;
+  const cached = opts.fresh ? undefined : answers.get<{ member: Hex; agent: Hex }>(key);
+  if (cached) return cached;
+  const [member, agent] = await collaboratorClient.readContract({
+    address: proxy,
+    abi: COLLABORATOR_ABI,
+    functionName: "creatorOf",
+    args: [fileId],
+  });
+  const creator = { member, agent };
+  answers.set(key, creator, member !== zeroAddress ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
+  return creator;
 };
 
 export const readCanAdmin = async (
@@ -115,11 +197,7 @@ export const readCanAdmin = async (
   return allowed;
 };
 
-/** The Portal's owner address and that address's collaboratorKeys DID; with `address`, null when the owner is another address. A failed read throws. */
-export const readPortalOwner = async (
-  portal: Hex,
-  opts: ReadOptions & { address?: string } = {}
-): Promise<{ address: Hex; did: string } | null> => {
+const readPortalOwnerAddress = async (portal: Hex, opts: ReadOptions = {}): Promise<Hex> => {
   const ownerKey = `owner:${portal.toLowerCase()}`;
   let address = opts.fresh ? undefined : answers.get<Hex>(ownerKey);
   if (!address) {
@@ -130,6 +208,15 @@ export const readPortalOwner = async (
     });
     answers.set(ownerKey, address, ACTIVE_TTL_SECONDS);
   }
+  return address;
+};
+
+/** The Portal's owner address and that address's collaboratorKeys DID; with `address`, null when the owner is another address. A failed read throws. */
+export const readPortalOwner = async (
+  portal: Hex,
+  opts: ReadOptions & { address?: string } = {}
+): Promise<{ address: Hex; did: string } | null> => {
+  const address = await readPortalOwnerAddress(portal, opts);
   if (opts.address !== undefined && address.toLowerCase() !== opts.address.toLowerCase()) return null;
   const didKey = `ownerDid:${portal.toLowerCase()}:${address.toLowerCase()}`;
   let did = opts.fresh ? undefined : answers.get<string>(didKey);
@@ -144,6 +231,55 @@ export const readPortalOwner = async (
   }
   return { address, did };
 };
+
+/** True when the address is an owner of the Safe that owns the Portal, the workspace's Admin Safe. A failed read throws. */
+export const isAdminSafeOwner = async (portal: Hex, address: Hex, opts: ReadOptions = {}): Promise<boolean> => {
+  const safe = await readPortalOwnerAddress(portal, opts);
+  const key = `safeOwner:${safe.toLowerCase()}:${address.toLowerCase()}`;
+  const cached = opts.fresh ? undefined : answers.get<boolean>(key);
+  if (cached !== undefined) return cached;
+  const owns = await collaboratorClient.readContract({
+    address: safe,
+    abi: SAFE_OWNERS_ABI,
+    functionName: "isOwner",
+    args: [address],
+  });
+  answers.set(key, owns, owns ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
+  return owns;
+};
+
+/** The Portal's file count, read fresh. A failed read throws. */
+export const readPortalFileCount = async (portal: Hex): Promise<bigint> =>
+  collaboratorClient.readContract({ address: portal, abi: PORTAL_OWNER_ABI, functionName: "getFileCount" });
+
+/** The Portal's move record, or null when it never moved. A failed read throws. */
+export const getMoveRecord = async (portal: string, opts: ReadOptions = {}): Promise<MoveRecord | null> => {
+  const key = portal.toLowerCase();
+  const kept = moveRecords.get(key);
+  if (!opts.fresh) {
+    if (kept && Date.now() - kept.at < ACTIVE_TTL_SECONDS * 1000) return kept.record;
+    if (!kept && answers.get(`noMove:${key}`)) return null;
+  }
+  const record = await mongodbStore.getMoveRecord(key);
+  if (!record) {
+    moveRecords.delete(key);
+    answers.set(`noMove:${key}`, true, NEGATIVE_TTL_SECONDS);
+    return null;
+  }
+  answers.del(`noMove:${key}`);
+  moveRecords.set(key, { record, at: Date.now() });
+  return record;
+};
+
+/** Drops this server's kept move record once a write changed it. */
+export const forgetMoveRecord = (portal: string): void => {
+  const key = portal.toLowerCase();
+  moveRecords.delete(key);
+  answers.del(`noMove:${key}`);
+};
+
+const moveRecorded = async (portal: string, opts: ReadOptions): Promise<boolean> =>
+  moveRecords.has(portal.toLowerCase()) || (await getMoveRecord(portal, opts)) !== null;
 
 /** The file's on-chain ID, or null while it isn't on-chain. */
 export const findOnChainFileId = async (
@@ -176,22 +312,87 @@ export const findOnChainFileId = async (
   return fileId;
 };
 
-/** Before the file is on-chain, its creator's member DID while active; after, the creator or the Portal owner, each still needing canAdmin. */
+const sameAddress = (a: string | null | undefined, b: string): boolean => !!a && a.toLowerCase() === b.toLowerCase();
+
+// The file's recorded creator, signing from that member address while it is live.
+const isFileCreator = async (
+  room: CollaboratorRoom,
+  fileId: bigint,
+  caller: RoomCaller,
+  opts: ReadOptions
+): Promise<boolean> => {
+  const creator = await readCreatorOf(room.proxy, fileId, opts);
+  if (creator.member === zeroAddress || !sameAddress(creator.member, caller.address)) return false;
+  return readIsMember(room.proxy, creator.member, opts);
+};
+
+// The Portal owner on its own address with its own DID; canAdmin also refuses a closed workspace.
+const isPortalOwnerCaller = async (
+  room: CollaboratorRoom,
+  fileId: bigint,
+  caller: RoomCaller,
+  opts: RoomOwnerOptions
+): Promise<boolean> => {
+  if (!opts.portalOwner) {
+    const owner = await readPortalOwner(room.portal, { fresh: opts.fresh, address: caller.address });
+    if (owner?.did !== caller.did) return false;
+  }
+  return readCanAdmin(room.proxy, fileId, caller.did, opts);
+};
+
+// The Portal's move record and, when the room's file was published on that Portal before the move, its on-chain id.
+const readMoveState = async (
+  room: CollaboratorRoom,
+  opts: ReadOptions
+): Promise<{ record: MoveRecord | null; publishedFileId: bigint | null }> => {
+  const record = await getMoveRecord(room.portal, opts);
+  if (!record) return { record: null, publishedFileId: null };
+  const fileId = await findOnChainFileId(room.portal, room.onChainName, opts);
+  return { record, publishedFileId: fileId !== null && fileId < BigInt(record.fileCountAtMove) ? fileId : null };
+};
+
+/** True when the room's file was on its Portal's chain before the Portal moved. A failed read throws. */
+export const publishedBeforeMove = async (room: CollaboratorRoom, opts: ReadOptions = {}): Promise<boolean> =>
+  (await readMoveState(room, opts)).publishedFileId !== null;
+
+// Created before the move: for a file published before it, its recorded creator or the Portal owner; otherwise the mapped creator while a member, else the workspace owner. Never the pinned DID.
+const isPreMoveRoomOwner = async (room: CollaboratorRoom, caller: RoomCaller, opts: RoomOwnerOptions): Promise<boolean> => {
+  const { record, publishedFileId: fileId } = await readMoveState(room, opts);
+  if (!record) return false;
+  if (fileId !== null) {
+    return (await isFileCreator(room, fileId, caller, opts)) || (await isPortalOwnerCaller(room, fileId, caller, opts));
+  }
+  const entry = room.creatorIdentityDid
+    ? record.members.find((m) => m.identityDid === room.creatorIdentityDid)
+    : undefined;
+  const creatorMember = entry && isAddress(entry.member) ? getAddress(entry.member) : null;
+  if (creatorMember && (await readIsMember(room.proxy, creatorMember, opts))) return sameAddress(creatorMember, caller.address);
+  // With no Portal pinned, the workspace owner never takes it.
+  if (room.preMoveNoPortal) return false;
+  if (opts.portalOwner) return true;
+  const address = getAddress(caller.address);
+  if ((await readIsMember(room.proxy, address, opts)) && (await isAdminSafeOwner(room.portal, address, opts))) return true;
+  return (await readPortalOwner(room.portal, { fresh: opts.fresh, address }))?.did === caller.did;
+};
+
+/** Decided by the caller's address. Before the file is on-chain, its creator: the pinned DID, at the anchor's address, as a live member. After, that creator while recorded on chain, or the Portal owner. A room created before its Portal moved has its own rule. */
 export const isRoomOwner = async (
   room: CollaboratorRoom,
-  did: string,
+  caller: RoomCaller,
   opts: RoomOwnerOptions = {}
 ): Promise<boolean> => {
+  if (room.preMove || room.preMoveNoPortal) return isPreMoveRoomOwner(room, caller, opts);
+  const isCreator =
+    (room.creatorDid === null || caller.did === room.creatorDid) &&
+    (!room.ownerAddress || sameAddress(room.ownerAddress, caller.address));
   const fileId = await findOnChainFileId(room.portal, room.onChainName, opts);
   if (fileId !== null) {
-    const isCreator = room.creatorDid === null || did === room.creatorDid;
-    if (!(await readCanAdmin(room.proxy, fileId, did, opts))) return false;
-    if (isCreator || opts.portalOwner) return true;
-    return (await readPortalOwner(room.portal, opts))?.did === did;
+    if (isCreator && (await isFileCreator(room, fileId, caller, opts))) return true;
+    return isPortalOwnerCaller(room, fileId, caller, opts);
   }
-  if (did !== room.creatorDid) return false;
-  const holder = await resolveCollaboratorDid(room.proxy, did, opts);
-  return holder.active && holder.agent === zeroAddress;
+  if (room.creatorDid === null || !isCreator) return false;
+  const address = getAddress(caller.address);
+  return (await readIsMember(room.proxy, address, opts)) && (await readDidOf(room.proxy, address, opts)) === caller.did;
 };
 
 /** The room's Collaborator view, or null when its Portal has no proxy. */
@@ -204,10 +405,19 @@ export const getCollaboratorRoom = async (
   const proxy = await getCollaboratorProxy(portal, opts);
   if (!proxy) return null;
   const anchor = await mongodbStore.getDocumentAnchor(documentId);
-  return {
+  const room: CollaboratorRoom = {
     proxy,
     portal: getAddress(portal),
     onChainName: anchor ? (anchor.ddocId ?? documentId) : (ddocId ?? documentId),
     creatorDid: anchor?.ownerDid ?? null,
+    preMove: false,
+    creatorIdentityDid: anchor?.ownerIdentityDid ?? null,
+    anchorPortal: anchor?.portalAddress ?? null,
+    contractPinned: anchor?.contractPinned === true,
+    ownerAddress: anchor?.ownerAddress ?? null,
   };
+  if (!anchor || anchor.contractPinned) return room;
+  if (anchor.portalAddress && anchor.portalAddress.toLowerCase() !== room.portal.toLowerCase()) return room;
+  if (!(await moveRecorded(room.portal, opts))) return room;
+  return anchor.portalAddress ? { ...room, preMove: true } : { ...room, preMoveNoPortal: true };
 };

@@ -3,7 +3,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 vi.mock("../../utils/collaborator", () => ({
   getCollaboratorRoom: vi.fn().mockResolvedValue(null),
   isRoomOwner: vi.fn(),
-  resolveCollaboratorDid: vi.fn(),
+  knownCollaboratorProxy: vi.fn().mockReturnValue(null),
+  readCollaboratorAccount: vi.fn(),
 }));
 import { handleAuth, getRoomName } from "../../services/socket-handlers";
 import { AppServer, AppSocket, AuthArgs, ErrorCode } from "../../types";

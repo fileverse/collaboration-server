@@ -16,7 +16,7 @@ vi.mock("../../utils/collaborator", () => ({
   isRoomOwner: vi.fn(),
   markNoProxyAuthenticated: vi.fn(),
   readPortalOwner: vi.fn(),
-  resolveCollaboratorDid: vi.fn(),
+  readCollaboratorAccount: vi.fn(),
 }));
 
 describe("verifyCollaborationToken cache (R4a)", () => {

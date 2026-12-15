@@ -9,7 +9,7 @@ vi.mock("../../utils/collaborator", () => ({
   collaboratorModeOn: vi.fn().mockReturnValue(false),
   getCollaboratorRoom: vi.fn(),
   isRoomOwner: vi.fn(),
-  resolveCollaboratorDid: vi.fn(),
+  readCollaboratorAccount: vi.fn(),
 }));
 
 function createFakeIO(fetchSocketsResponse: any[] = []): AppServer {

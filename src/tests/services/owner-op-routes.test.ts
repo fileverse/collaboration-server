@@ -16,7 +16,7 @@ vi.mock("../../utils/collaborator", () => ({
   readPortalOwner: vi.fn(),
   getCollaboratorRoom: vi.fn(),
   isRoomOwner: vi.fn(),
-  resolveCollaboratorDid: vi.fn(),
+  readCollaboratorAccount: vi.fn(),
 }));
 
 function res() {

@@ -13,8 +13,8 @@ vi.mock("../../utils/collaborator", () => ({
   getCollaboratorRoom: vi.fn(),
   isRoomOwner: vi.fn(),
   markNoProxyAuthenticated: vi.fn(),
+  readCollaboratorAccount: vi.fn(),
   readPortalOwner: vi.fn(),
-  resolveCollaboratorDid: vi.fn(),
 }));
 
 import { AuthService } from "../../services/auth";
@@ -25,8 +25,8 @@ import {
   getCollaboratorRoom,
   isRoomOwner,
   markNoProxyAuthenticated,
+  readCollaboratorAccount,
   readPortalOwner,
-  resolveCollaboratorDid,
 } from "../../utils/collaborator";
 
 const asMock = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
@@ -37,6 +37,10 @@ const AGENT = "0x0000000000000000000000000000000000000a22" as const;
 const ADMIN_SA = "0x0000000000000000000000000000000000000A33" as const;
 const ZERO = "0x0000000000000000000000000000000000000000";
 const DID = "did:key:zCaller";
+const NO_AGENT = { member: ZERO, canWrite: false, active: false };
+const MEMBER_ACCOUNT = { did: DID, member: true, agent: null };
+const SUSPENDED_ACCOUNT = { did: DID, member: false, agent: NO_AGENT };
+const NO_ACCOUNT = { did: "", member: false, agent: NO_AGENT };
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -53,7 +57,7 @@ describe("verifyWorkspaceToken", () => {
   const auth = new AuthService("did:server");
 
   it("accepts a member's own active DID with the member's address", async () => {
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: MEMBER, agent: ZERO, active: true });
+    asMock(readCollaboratorAccount).mockResolvedValue(MEMBER_ACCOUNT);
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, MEMBER)).resolves.toEqual({ did: DID, kind: "member" });
     expect(ucans.verify).toHaveBeenCalledWith(
       "tok",
@@ -69,32 +73,37 @@ describe("verifyWorkspaceToken", () => {
   });
 
   it("accepts an agent's DID only with the agent's address", async () => {
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: MEMBER, agent: AGENT, active: true });
+    asMock(readCollaboratorAccount).mockImplementation(async (_proxy: string, address: string) =>
+      address === AGENT
+        ? { did: DID, member: false, agent: { member: MEMBER, canWrite: true, active: true } }
+        : { did: "did:key:zMemberOwn", member: true, agent: null }
+    );
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, AGENT)).resolves.toEqual({ did: DID, kind: "agent" });
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, MEMBER)).resolves.toBeNull();
+    expect(readCollaboratorAccount).toHaveBeenCalledWith(PROXY, MEMBER, {});
   });
 
   it("refuses the proxy's own address (the shared DID) before any read", async () => {
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, PROXY)).resolves.toBeNull();
-    expect(resolveCollaboratorDid).not.toHaveBeenCalled();
+    expect(readCollaboratorAccount).not.toHaveBeenCalled();
     expect(readPortalOwner).not.toHaveBeenCalled();
     expect(getOwnerDid).not.toHaveBeenCalled();
   });
 
   it("refuses a suspended member", async () => {
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: MEMBER, agent: ZERO, active: false });
+    asMock(readCollaboratorAccount).mockResolvedValue(SUSPENDED_ACCOUNT);
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, MEMBER)).resolves.toBeNull();
   });
 
   it("makes no chain read for a token that fails verification", async () => {
     asMock(ucans.verify).mockResolvedValue({ ok: false });
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, MEMBER)).resolves.toBeNull();
-    expect(resolveCollaboratorDid).not.toHaveBeenCalled();
+    expect(readCollaboratorAccount).not.toHaveBeenCalled();
     expect(readPortalOwner).not.toHaveBeenCalled();
   });
 
   it("accepts the Portal owner's DID from the AdminSA, read fresh on the Collaborator path", async () => {
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: ZERO, agent: ZERO, active: false });
+    asMock(readCollaboratorAccount).mockResolvedValue(NO_ACCOUNT);
     asMock(readPortalOwner).mockResolvedValue({ address: ADMIN_SA, did: DID });
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, ADMIN_SA.toLowerCase())).resolves.toEqual({
       did: DID,
@@ -105,25 +114,25 @@ describe("verifyWorkspaceToken", () => {
   });
 
   it("refuses a non-owner address even when the owner's DID is the token's", async () => {
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: ZERO, agent: ZERO, active: false });
+    asMock(readCollaboratorAccount).mockResolvedValue(NO_ACCOUNT);
     asMock(readPortalOwner).mockResolvedValue({ address: ADMIN_SA, did: DID });
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, MEMBER)).resolves.toBeNull();
     expect(readPortalOwner).toHaveBeenCalledWith(PORTAL, { fresh: true, address: MEMBER });
   });
 
   it("refuses when the owner read finds another owner address", async () => {
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: ZERO, agent: ZERO, active: false });
+    asMock(readCollaboratorAccount).mockResolvedValue(NO_ACCOUNT);
     asMock(readPortalOwner).mockResolvedValue(null);
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, MEMBER)).resolves.toBeNull();
   });
 
   it("refuses the owner's address with a DID that isn't the owner's", async () => {
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: ZERO, agent: ZERO, active: false });
+    asMock(readCollaboratorAccount).mockResolvedValue(NO_ACCOUNT);
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, ADMIN_SA)).resolves.toBeNull();
   });
 
   it("denies when the Portal owner can't be read", async () => {
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: ZERO, agent: ZERO, active: false });
+    asMock(readCollaboratorAccount).mockResolvedValue(NO_ACCOUNT);
     asMock(readPortalOwner).mockRejectedValue(new Error("rpc down"));
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, ADMIN_SA)).rejects.toThrow("rpc down");
     asMock(getCollaboratorProxy).mockResolvedValue(PROXY);
@@ -137,16 +146,16 @@ describe("verifyWorkspaceToken", () => {
 describe("verifyOwnerToken on a Collaborator Portal", () => {
   const auth = new AuthService("did:server");
 
-  it("reads resolveDid fresh", async () => {
+  it("reads the caller's account fresh", async () => {
     asMock(getCollaboratorProxy).mockResolvedValue(PROXY);
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: MEMBER, agent: ZERO, active: true });
+    asMock(readCollaboratorAccount).mockResolvedValue(MEMBER_ACCOUNT);
     await expect(auth.verifyOwnerToken("tok", PORTAL, MEMBER)).resolves.toBe(DID);
-    expect(resolveCollaboratorDid).toHaveBeenCalledWith(PROXY, DID, { fresh: true });
+    expect(readCollaboratorAccount).toHaveBeenCalledWith(PROXY, MEMBER, { fresh: true });
   });
 
-  it("denies when resolveDid can't be read, without falling back to collaboratorKeys", async () => {
+  it("denies when the caller's account can't be read, without falling back to collaboratorKeys", async () => {
     asMock(getCollaboratorProxy).mockResolvedValue(PROXY);
-    asMock(resolveCollaboratorDid).mockRejectedValue(new Error("rpc down"));
+    asMock(readCollaboratorAccount).mockRejectedValue(new Error("rpc down"));
     await expect(auth.verifyOwnerToken("tok", PORTAL, MEMBER)).resolves.toBeNull();
     expect(getOwnerDid).not.toHaveBeenCalled();
     expect(refreshOwnerDid).not.toHaveBeenCalled();
@@ -156,7 +165,7 @@ describe("verifyOwnerToken on a Collaborator Portal", () => {
     asMock(getCollaboratorProxy).mockResolvedValue(PROXY);
     asMock(ucans.verify).mockResolvedValue({ ok: false });
     await expect(auth.verifyOwnerToken("tok", PORTAL, MEMBER)).resolves.toBeNull();
-    expect(resolveCollaboratorDid).not.toHaveBeenCalled();
+    expect(readCollaboratorAccount).not.toHaveBeenCalled();
   });
 
   it("denies when proxyOf can't be read", async () => {
@@ -174,7 +183,7 @@ describe("verifyOwnerToken on a Portal without a proxy", () => {
     asMock(getOwnerDid).mockResolvedValue("did:key:zShared");
     await expect(auth.verifyOwnerToken("tok", PORTAL, MEMBER)).resolves.toBe("did:key:zShared");
     expect(getOwnerDid).toHaveBeenCalledWith(PORTAL, MEMBER);
-    expect(resolveCollaboratorDid).not.toHaveBeenCalled();
+    expect(readCollaboratorAccount).not.toHaveBeenCalled();
     expect(readPortalOwner).not.toHaveBeenCalled();
     expect(markNoProxyAuthenticated).toHaveBeenCalledWith(PORTAL);
   });
@@ -243,37 +252,41 @@ describe("verifyOwnerOp in a Collaborator room", () => {
 
   it("accepts the room's owner, read fresh", async () => {
     asMock(getCollaboratorRoom).mockResolvedValue(room);
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: MEMBER, agent: ZERO, active: true });
+    asMock(readCollaboratorAccount).mockResolvedValue(MEMBER_ACCOUNT);
     asMock(isRoomOwner).mockResolvedValue(true);
     await expect(auth.verifyOwnerOp({ ...op, ownerToken: "tok", ownerAddress: MEMBER })).resolves.toBe(true);
     expect(getCollaboratorRoom).toHaveBeenCalledWith("doc-1", PORTAL, null, { fresh: true });
-    expect(resolveCollaboratorDid).toHaveBeenCalledWith(PROXY, DID, { fresh: true });
-    expect(isRoomOwner).toHaveBeenCalledWith(room, DID, { fresh: true, portalOwner: false });
+    expect(readCollaboratorAccount).toHaveBeenCalledWith(PROXY, MEMBER, { fresh: true });
+    expect(isRoomOwner).toHaveBeenCalledWith(room, { did: DID, address: MEMBER }, { fresh: true, portalOwner: false });
   });
 
   it("passes a proven Portal owner through to the room-owner check", async () => {
     asMock(getCollaboratorRoom).mockResolvedValue(room);
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: ZERO, agent: ZERO, active: false });
+    asMock(readCollaboratorAccount).mockResolvedValue(NO_ACCOUNT);
     asMock(readPortalOwner).mockResolvedValue({ address: ADMIN_SA, did: DID });
     asMock(isRoomOwner).mockResolvedValue(true);
     const ownerAddress = ADMIN_SA.toLowerCase() as `0x${string}`;
     await expect(auth.verifyOwnerOp({ ...op, ownerToken: "tok", ownerAddress })).resolves.toBe(true);
-    expect(isRoomOwner).toHaveBeenCalledWith(room, DID, { fresh: true, portalOwner: true });
+    expect(isRoomOwner).toHaveBeenCalledWith(room, { did: DID, address: ownerAddress }, { fresh: true, portalOwner: true });
   });
 
   it("refuses an agent", async () => {
     asMock(getCollaboratorRoom).mockResolvedValue(room);
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: MEMBER, agent: AGENT, active: true });
+    asMock(readCollaboratorAccount).mockResolvedValue({
+      did: DID,
+      member: false,
+      agent: { member: MEMBER, canWrite: true, active: true },
+    });
     await expect(auth.verifyOwnerOp({ ...op, ownerToken: "tok", ownerAddress: AGENT })).resolves.toBe(false);
     expect(isRoomOwner).not.toHaveBeenCalled();
   });
 
   it("refuses an active member who is not the room's owner", async () => {
     asMock(getCollaboratorRoom).mockResolvedValue(room);
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: MEMBER, agent: ZERO, active: true });
+    asMock(readCollaboratorAccount).mockResolvedValue(MEMBER_ACCOUNT);
     asMock(isRoomOwner).mockResolvedValue(false);
     await expect(auth.verifyOwnerOp({ ...op, ownerToken: "tok", ownerAddress: MEMBER })).resolves.toBe(false);
-    expect(isRoomOwner).toHaveBeenCalledWith(room, DID, { fresh: true, portalOwner: false });
+    expect(isRoomOwner).toHaveBeenCalledWith(room, { did: DID, address: MEMBER }, { fresh: true, portalOwner: false });
   });
 
   it("keeps the identity proof for a Portal without a proxy", async () => {
@@ -289,7 +302,7 @@ describe("verifyOwnerOp in a Collaborator room", () => {
 
   it("refuses a suspended creator", async () => {
     asMock(getCollaboratorRoom).mockResolvedValue(room);
-    asMock(resolveCollaboratorDid).mockResolvedValue({ member: MEMBER, agent: ZERO, active: false });
+    asMock(readCollaboratorAccount).mockResolvedValue(SUSPENDED_ACCOUNT);
     await expect(auth.verifyOwnerOp({ ...op, ownerToken: "tok", ownerAddress: MEMBER })).resolves.toBe(false);
   });
 
@@ -314,7 +327,7 @@ describe("isLocallyValid", () => {
     asMock(ucans.validate).mockResolvedValueOnce({ payload: { aud: "did:someone-else" } });
     await expect(auth.isLocallyValid("tok")).resolves.toBe(false);
     expect(getCollaboratorProxy).not.toHaveBeenCalled();
-    expect(resolveCollaboratorDid).not.toHaveBeenCalled();
+    expect(readCollaboratorAccount).not.toHaveBeenCalled();
     expect(readPortalOwner).not.toHaveBeenCalled();
   });
 });

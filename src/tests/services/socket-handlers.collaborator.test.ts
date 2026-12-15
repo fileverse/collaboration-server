@@ -2,11 +2,17 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const getCollaboratorRoom = vi.fn();
 const isRoomOwner = vi.fn();
-const resolveCollaboratorDid = vi.fn();
+const readCollaboratorAccount = vi.fn();
+const readIsMember = vi.fn();
+type Account = { did: string; member: boolean; agent: { member: string; canWrite: boolean; active: boolean } | null };
 vi.mock("../../utils/collaborator", () => ({
+  activeWithDid: (account: Account, did: string) =>
+    account.did === did && (account.member || account.agent?.active === true),
   getCollaboratorRoom: (...a: unknown[]) => getCollaboratorRoom(...a),
   isRoomOwner: (...a: unknown[]) => isRoomOwner(...a),
-  resolveCollaboratorDid: (...a: unknown[]) => resolveCollaboratorDid(...a),
+  knownCollaboratorProxy: () => null,
+  readCollaboratorAccount: (...a: unknown[]) => readCollaboratorAccount(...a),
+  readIsMember: (...a: unknown[]) => readIsMember(...a),
 }));
 
 import {
@@ -133,7 +139,11 @@ describe("joining a Collaborator room", () => {
     const socket = newSocket();
     await handleAuth(deps, io, socket, ownerArgs(), vi.fn());
     expect(socket.data.role).toBe("owner");
-    expect(isRoomOwner).toHaveBeenCalledWith(ROOM, "did:key:zCreator", { fresh: true, portalOwner: false });
+    expect(isRoomOwner).toHaveBeenCalledWith(
+      ROOM,
+      { did: "did:key:zCreator", address: MEMBER.toLowerCase() },
+      { fresh: true, portalOwner: false }
+    );
   });
 
   it("seats a proven Portal owner without reading the owner again", async () => {
@@ -142,7 +152,11 @@ describe("joining a Collaborator room", () => {
     const socket = newSocket();
     await handleAuth(deps, io, socket, ownerArgs(), vi.fn());
     expect(socket.data.role).toBe("owner");
-    expect(isRoomOwner).toHaveBeenCalledWith(ROOM, "did:key:zPortalOwner", { fresh: true, portalOwner: true });
+    expect(isRoomOwner).toHaveBeenCalledWith(
+      ROOM,
+      { did: "did:key:zPortalOwner", address: MEMBER.toLowerCase() },
+      { fresh: true, portalOwner: true }
+    );
   });
 
   it("keeps the Portal owner off the workspace rail", async () => {
@@ -192,20 +206,24 @@ describe("joining a Collaborator room", () => {
   });
 });
 
-type Holder = { member: string; agent: string; active: boolean };
-const holders = (byDid: Record<string, Holder>) =>
-  resolveCollaboratorDid.mockImplementation(
-    async (_proxy: string, did: string) => byDid[did] ?? { member: ZERO, agent: ZERO, active: false }
+const accounts = (byAddress: Record<string, Account>) =>
+  readCollaboratorAccount.mockImplementation(
+    async (_proxy: string, address: string) =>
+      byAddress[address.toLowerCase()] ?? { did: "", member: false, agent: { member: ZERO, canWrite: false, active: false } }
   );
-const creatorsAgent: Record<string, Holder> = {
-  "did:key:zAgent": { member: MEMBER, agent: AGENT, active: true },
-  "did:key:zCreator": { member: MEMBER, agent: ZERO, active: true },
-};
+const agentAccount = (member: string, active = true): Account => ({
+  did: "did:key:zAgent",
+  member: false,
+  agent: { member, canWrite: true, active },
+});
+const creatorsAgent: Record<string, Account> = { [AGENT.toLowerCase()]: agentAccount(MEMBER) };
 
 describe("the creator's own agent in a Collaborator room", () => {
   const agentArgs = (): AuthArgs => ({ ...ownerArgs(), ownerAddress: AGENT, identityToken: undefined });
 
   beforeEach(() => {
+    getCollaboratorRoom.mockResolvedValue({ ...ROOM, ownerAddress: MEMBER.toLowerCase() });
+    readIsMember.mockImplementation(async (_proxy: string, member: string) => member.toLowerCase() === MEMBER.toLowerCase());
     sessionManager.getSession.mockResolvedValue({
       sessionDid: "session-1",
       ownerDid: "did:key:zCreator",
@@ -219,21 +237,21 @@ describe("the creator's own agent in a Collaborator room", () => {
     sessionManager.getCollabJoinEnabled.mockResolvedValue(false);
   });
 
-  it("seats the agent of the doc's creator as an editor on the creator-agent rail, reading both DIDs fresh", async () => {
-    holders(creatorsAgent);
+  it("seats the agent of the doc's creator as an editor on the creator-agent rail, reading its address and member fresh", async () => {
+    accounts(creatorsAgent);
     const socket = newSocket();
     await handleAuth(deps, io, socket, agentArgs(), vi.fn());
     expect(socket.data.role).toBe("editor");
     expect(socket.data.rail).toBe("creator-agent");
     expect(socket.data.railKind).toBe("creator-agent");
     expect(socket.data.agentAddress).toBe(AGENT.toLowerCase());
-    expect(resolveCollaboratorDid).toHaveBeenCalledWith(ROOM.proxy, "did:key:zAgent", { fresh: true });
-    expect(resolveCollaboratorDid).toHaveBeenCalledWith(ROOM.proxy, "did:key:zCreator", { fresh: true });
+    expect(readCollaboratorAccount).toHaveBeenCalledWith(ROOM.proxy, AGENT, { fresh: true });
+    expect(readIsMember).toHaveBeenCalledWith(ROOM.proxy, MEMBER, { fresh: true });
     expect(isRoomOwner).not.toHaveBeenCalled();
   });
 
   it("refuses another member's agent", async () => {
-    holders({ ...creatorsAgent, "did:key:zAgent": { member: OTHER_MEMBER, agent: AGENT, active: true } });
+    accounts({ [AGENT.toLowerCase()]: agentAccount(OTHER_MEMBER) });
     const socket = newSocket();
     const callback = vi.fn();
     await handleAuth(deps, io, socket, agentArgs(), callback);
@@ -241,17 +259,17 @@ describe("the creator's own agent in a Collaborator room", () => {
     expect(socket.data.rail).toBeUndefined();
   });
 
-  it("refuses when the room has no recorded creator", async () => {
-    getCollaboratorRoom.mockResolvedValue({ ...ROOM, creatorDid: null });
-    holders(creatorsAgent);
+  it("refuses when the room's anchor records no creator address", async () => {
+    getCollaboratorRoom.mockResolvedValue({ ...ROOM, ownerAddress: null });
+    accounts(creatorsAgent);
     const callback = vi.fn();
     await handleAuth(deps, io, newSocket(), agentArgs(), callback);
     expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
-    expect(resolveCollaboratorDid).not.toHaveBeenCalled();
+    expect(readCollaboratorAccount).not.toHaveBeenCalled();
   });
 
-  it("refuses, and falls to link editing, when a DID can't be read", async () => {
-    resolveCollaboratorDid.mockRejectedValue(new Error("rpc down"));
+  it("refuses, and falls to link editing, when the agent's address can't be read", async () => {
+    readCollaboratorAccount.mockRejectedValue(new Error("rpc down"));
     const callback = vi.fn();
     await handleAuth(deps, io, newSocket(), agentArgs(), callback);
     expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
@@ -259,12 +277,12 @@ describe("the creator's own agent in a Collaborator room", () => {
 
   it("keeps team edit first for an agent", async () => {
     sessionManager.getWorkspaceEditEnabled.mockResolvedValue(true);
-    holders(creatorsAgent);
+    accounts(creatorsAgent);
     const socket = newSocket();
     await handleAuth(deps, io, socket, agentArgs(), vi.fn());
     expect(socket.data.rail).toBe("workspace");
     expect(socket.data.agentAddress).toBe(AGENT.toLowerCase());
-    expect(resolveCollaboratorDid).not.toHaveBeenCalled();
+    expect(readCollaboratorAccount).not.toHaveBeenCalled();
   });
 });
 
@@ -287,12 +305,17 @@ describe("creating a Collaborator room", () => {
     isRoomOwner.mockResolvedValue(true);
     const socket = newSocket();
     await handleAuth(deps, io, socket, ownerArgs(), vi.fn());
-    expect(isRoomOwner).toHaveBeenCalledWith({ ...ROOM, creatorDid: "did:key:zMember" }, "did:key:zMember", {
-      fresh: true,
-      portalOwner: false,
-    });
+    expect(isRoomOwner).toHaveBeenCalledWith(
+      { ...ROOM, creatorDid: "did:key:zMember" },
+      { did: "did:key:zMember", address: MEMBER.toLowerCase() },
+      { fresh: true, portalOwner: false }
+    );
     expect(mongodbStore.pinDocumentPortalIfAbsent).toHaveBeenCalledWith(
-      expect.objectContaining({ ownerDid: "did:key:zMember", expectedOwnerDid: "did:key:zMember" })
+      expect.objectContaining({
+        ownerDid: "did:key:zMember",
+        expectedOwnerDid: "did:key:zMember",
+        ownerAddress: MEMBER.toLowerCase(),
+      })
     );
     expect(sessionManager.createSession).toHaveBeenCalledWith(expect.objectContaining({ ownerDid: "did:key:zMember" }));
     expect(socket.data.role).toBe("owner");
@@ -339,10 +362,11 @@ describe("creating a Collaborator room", () => {
     isRoomOwner.mockResolvedValue(false);
     const callback = vi.fn();
     await handleAuth(deps, io, newSocket(), ownerArgs(), callback);
-    expect(isRoomOwner).toHaveBeenCalledWith({ ...ROOM, creatorDid: "did:key:zCreator" }, "did:key:zOtherMember", {
-      fresh: true,
-      portalOwner: false,
-    });
+    expect(isRoomOwner).toHaveBeenCalledWith(
+      { ...ROOM, creatorDid: "did:key:zCreator" },
+      { did: "did:key:zOtherMember", address: MEMBER.toLowerCase() },
+      { fresh: true, portalOwner: false }
+    );
     expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 401 }));
     expect(mongodbStore.pinDocumentPortalIfAbsent).not.toHaveBeenCalled();
     expectNothingCreated();
@@ -371,10 +395,11 @@ describe("creating a Collaborator room", () => {
     mongodbStore.pinDocumentPortalIfAbsent.mockResolvedValue({ portalAddress: PORTAL, ownerDid: "did:key:zCreator" });
     const socket = newSocket();
     await handleAuth(deps, io, socket, ownerArgs(), vi.fn());
-    expect(isRoomOwner).toHaveBeenCalledWith({ ...ROOM, creatorDid: "did:key:zCreator" }, "did:key:zPortalOwner", {
-      fresh: true,
-      portalOwner: true,
-    });
+    expect(isRoomOwner).toHaveBeenCalledWith(
+      { ...ROOM, creatorDid: "did:key:zCreator" },
+      { did: "did:key:zPortalOwner", address: MEMBER.toLowerCase() },
+      { fresh: true, portalOwner: true }
+    );
     expect(sessionManager.createSession).toHaveBeenCalledWith(expect.objectContaining({ ownerDid: "did:key:zPortalOwner" }));
     expect(socket.data.workspace).toMatchObject({ creatorDid: "did:key:zCreator", did: "did:key:zPortalOwner" });
   });
@@ -398,7 +423,7 @@ describe("isStillAdmitted in a Collaborator room", () => {
     const owner = open({ role: "owner" });
     await expect(isStillAdmitted(owner, deps)).resolves.toBe(true);
     await expect(isStillAdmitted(owner, deps)).resolves.toBe(false);
-    expect(isRoomOwner).toHaveBeenCalledWith(workspace, "did:key:zCreator");
+    expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
   });
 
   it("fails closed for an owner when the read fails", async () => {
@@ -409,12 +434,17 @@ describe("isStillAdmitted in a Collaborator room", () => {
   it("drops a suspended DID from the workspace rail, and fails closed on a failed read", async () => {
     sessionManager.getWorkspaceEditEnabled.mockResolvedValue(true);
     const editor = open({ role: "editor", rail: "workspace", railKind: "workspace" });
-    resolveCollaboratorDid.mockResolvedValueOnce({ member: MEMBER, agent: ZERO, active: true });
+    readCollaboratorAccount.mockResolvedValueOnce({ did: "did:key:zCreator", member: true, agent: null });
     await expect(isStillAdmitted(editor, deps)).resolves.toBe(true);
-    resolveCollaboratorDid.mockResolvedValueOnce({ member: MEMBER, agent: ZERO, active: false });
+    readCollaboratorAccount.mockResolvedValueOnce({
+      did: "did:key:zCreator",
+      member: false,
+      agent: { member: ZERO, canWrite: false, active: false },
+    });
     await expect(isStillAdmitted(editor, deps)).resolves.toBe(false);
-    resolveCollaboratorDid.mockRejectedValueOnce(new Error("rpc down"));
+    readCollaboratorAccount.mockRejectedValueOnce(new Error("rpc down"));
     await expect(isStillAdmitted(editor, deps)).resolves.toBe(false);
+    expect(readCollaboratorAccount).toHaveBeenCalledWith(ROOM.proxy, MEMBER.toLowerCase());
   });
 
   it("drops the creator's agent once it goes inactive, and fails closed on a failed read", async () => {
@@ -422,13 +452,14 @@ describe("isStillAdmitted in a Collaborator room", () => {
       role: "editor",
       rail: "creator-agent",
       railKind: "creator-agent",
-      workspace: { ...ROOM, did: "did:key:zAgent", address: AGENT.toLowerCase() },
+      workspace: { ...ROOM, ownerAddress: MEMBER.toLowerCase(), did: "did:key:zAgent", address: AGENT.toLowerCase() },
     });
-    holders(creatorsAgent);
+    readIsMember.mockResolvedValue(true);
+    accounts(creatorsAgent);
     await expect(isStillAdmitted(agent, deps)).resolves.toBe(true);
-    holders({ ...creatorsAgent, "did:key:zAgent": { member: MEMBER, agent: AGENT, active: false } });
+    accounts({ [AGENT.toLowerCase()]: agentAccount(MEMBER, false) });
     await expect(isStillAdmitted(agent, deps)).resolves.toBe(false);
-    resolveCollaboratorDid.mockRejectedValue(new Error("rpc down"));
+    readCollaboratorAccount.mockRejectedValue(new Error("rpc down"));
     await expect(isStillAdmitted(agent, deps)).resolves.toBe(false);
     expect(sessionManager.getCollabJoinEnabled).not.toHaveBeenCalled();
   });
@@ -474,7 +505,7 @@ describe("handler rechecks on a Collaborator room's owner socket", () => {
     const socket = ownerSocket();
     const callback = vi.fn();
     await handleDocumentUpdate(deps, io, socket, { documentId: "doc-1", data: "AAAA", collaborationToken: "collab" } as never, callback);
-    expect(isRoomOwner).toHaveBeenCalledWith(workspace, "did:key:zCreator");
+    expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
     expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
     expect(socket.disconnect).toHaveBeenCalledWith(true);
   });
@@ -493,7 +524,7 @@ describe("handler rechecks on a Collaborator room's owner socket", () => {
     const socket = ownerSocket();
     const callback = vi.fn();
     await handleDocumentCommit(deps, socket, commitArgs as never, callback);
-    expect(isRoomOwner).toHaveBeenCalledWith(workspace, "did:key:zCreator");
+    expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
     expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
     expect(socket.disconnect).toHaveBeenCalledWith(true);
     expect(authService.verifyOwnerToken).not.toHaveBeenCalled();
@@ -517,7 +548,7 @@ describe("handler rechecks on a Collaborator room's owner socket", () => {
     const socket = ownerSocket();
     const callback = vi.fn();
     await handleSetDocumentMeta(deps, socket, { documentId: "doc-1", editLock: "lock", title: "t" } as never, callback);
-    expect(isRoomOwner).toHaveBeenCalledWith(workspace, "did:key:zCreator");
+    expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
     expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
     expect(socket.disconnect).toHaveBeenCalledWith(true);
     expect(mongodbStore.upsertDocumentMeta).not.toHaveBeenCalled();
@@ -535,7 +566,7 @@ describe("handler rechecks on a Collaborator room's owner socket", () => {
     const socket = ownerSocket();
     const callback = vi.fn();
     await handleMirrorSnapshot(deps, socket, { documentId: "doc-1", data: "AAAA", fileKeyEpoch: 0 } as never, callback);
-    expect(isRoomOwner).toHaveBeenCalledWith(workspace, "did:key:zCreator");
+    expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
     expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
     expect(socket.disconnect).toHaveBeenCalledWith(true);
   });

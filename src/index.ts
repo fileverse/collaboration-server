@@ -19,6 +19,7 @@ import {
   createWorkspaceEditTierHandler,
   createEvictEditActorsHandler,
   createEvictWorkspaceMemberHandler,
+  createMoveRecordHandler,
   createListMyDocumentsHandler,
   createDeleteDocumentHandler,
   createMirrorReadHandler,
@@ -129,6 +130,10 @@ class CollaborationServer {
     this.app.post(
       "/workspaces/:portalAddress/evict-member",
       createEvictWorkspaceMemberHandler({ authService, sessionManager }, this.io)
+    );
+    this.app.post(
+      "/workspaces/:portalAddress/move-record",
+      createMoveRecordHandler({ authService, mongodbStore })
     );
     this.app.post(
       "/documents/:documentId/rotate-session",
