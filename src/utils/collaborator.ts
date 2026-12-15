@@ -1,7 +1,7 @@
 import NodeCache from "node-cache";
 import { getAddress, isAddress, zeroAddress, type Hex } from "viem";
 import { config } from "../config";
-import { COLLABORATOR_ABI, COLLABORATOR_FACTORY_ABI, PORTAL_OWNER_ABI, SAFE_OWNERS_ABI } from "../abi/collaborator-abi";
+import { COLLABORATOR_ABI, COLLABORATOR_FACTORY_ABI, PORTAL_OWNER_ABI } from "../abi/collaborator-abi";
 import { logger } from "../services/logger";
 import { mongodbStore, type MoveRecord } from "../services/mongodb-store";
 import type { CollaboratorRoom } from "../types/index";
@@ -232,22 +232,6 @@ export const readPortalOwner = async (
   return { address, did };
 };
 
-/** True when the address is an owner of the Safe that owns the Portal, the workspace's Admin Safe. A failed read throws. */
-export const isAdminSafeOwner = async (portal: Hex, address: Hex, opts: ReadOptions = {}): Promise<boolean> => {
-  const safe = await readPortalOwnerAddress(portal, opts);
-  const key = `safeOwner:${safe.toLowerCase()}:${address.toLowerCase()}`;
-  const cached = opts.fresh ? undefined : answers.get<boolean>(key);
-  if (cached !== undefined) return cached;
-  const owns = await collaboratorClient.readContract({
-    address: safe,
-    abi: SAFE_OWNERS_ABI,
-    functionName: "isOwner",
-    args: [address],
-  });
-  answers.set(key, owns, owns ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
-  return owns;
-};
-
 /** The Portal's file count, read fresh. A failed read throws. */
 export const readPortalFileCount = async (portal: Hex): Promise<bigint> =>
   collaboratorClient.readContract({ address: portal, abi: PORTAL_OWNER_ABI, functionName: "getFileCount" });
@@ -355,7 +339,7 @@ const readMoveState = async (
 export const publishedBeforeMove = async (room: CollaboratorRoom, opts: ReadOptions = {}): Promise<boolean> =>
   (await readMoveState(room, opts)).publishedFileId !== null;
 
-// Created before the move: for a file published before it, its recorded creator or the Portal owner; otherwise the mapped creator while a member, else the workspace owner. Never the pinned DID.
+// Created before the move: for a file published before it, its recorded creator or the Portal owner; otherwise the mapped creator while a member, else the Portal owner on its own address with its own DID. Never the pinned DID.
 const isPreMoveRoomOwner = async (room: CollaboratorRoom, caller: RoomCaller, opts: RoomOwnerOptions): Promise<boolean> => {
   const { record, publishedFileId: fileId } = await readMoveState(room, opts);
   if (!record) return false;
@@ -371,7 +355,6 @@ const isPreMoveRoomOwner = async (room: CollaboratorRoom, caller: RoomCaller, op
   if (room.preMoveNoPortal) return false;
   if (opts.portalOwner) return true;
   const address = getAddress(caller.address);
-  if ((await readIsMember(room.proxy, address, opts)) && (await isAdminSafeOwner(room.portal, address, opts))) return true;
   return (await readPortalOwner(room.portal, { fresh: opts.fresh, address }))?.did === caller.did;
 };
 

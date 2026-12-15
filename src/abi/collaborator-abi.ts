@@ -79,13 +79,3 @@ export const PORTAL_OWNER_ABI = [
     type: "function",
   },
 ] as const;
-
-export const SAFE_OWNERS_ABI = [
-  {
-    inputs: [{ internalType: "address", name: "owner", type: "address" }],
-    name: "isOwner",
-    outputs: [{ internalType: "bool", name: "", type: "bool" }],
-    stateMutability: "view",
-    type: "function",
-  },
-] as const;
