@@ -260,16 +260,14 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
         return;
       }
       if (body.onFail !== undefined) {
-        const withGrant = body.grant !== undefined && isPostAnchor(body.onFail);
+        // The device running the row records the drop its members owe right
+        // after the gate re-admitted them (with or without the grant), and
+        // reports `null` with failed when it ran the calls itself.
+        const recorded = isPostAnchor(body.onFail) && body.state === "admitted";
         const tabRanIt = body.onFail === null && body.state === "failed";
-        // A Retry: its add reinstates the member, so the calls the failed run
-        // staged are void. The executor's own re-admit of a requeued row sends
-        // no onFail and keeps them.
-        const retried = body.onFail === null && body.state === "admitted" && !!body.holder;
-        if (!withGrant && !tabRanIt && !retried) {
+        if (!recorded && !tabRanIt) {
           res.status(400).json({
-            error:
-              "onFail is taken with a grant, as null with failed, or as null with a held admitted",
+            error: "onFail is taken with admitted from the holder, or as null with failed",
           });
           return;
         }

@@ -139,18 +139,21 @@ describe("pending grants on the store", () => {
     expect(findOneAndUpdate.mock.calls[2][1].$set).toMatchObject({ onFail: null, grant: null });
   });
 
-  it("clears the owed unenroll only when the Retry says so: an executor re-admit of a requeued row keeps it", async () => {
+  it("never clears the owed drop on a re-admit, and records a new one from the holder", async () => {
     findOneAndUpdate.mockReturnValue(lean(row({ state: "admitted", hadGrant: true })));
-    // Retry: its add reinstates and re-admits that member.
-    await store.patchIntent("doc-1", "i-1", { state: "admitted", holder: "tab-1", onFail: null });
-    expect(findOneAndUpdate.mock.calls[0][1].$set).toMatchObject({
-      onFail: null,
-      postAnchor: null,
-    });
-    // The executor taking a lease on a row the sweep requeued: the first
-    // grant's member is still at the gate, so the drop stays owed.
+    // Retry, or the executor taking a row the sweep requeued: the drop stays
+    // owed until the run's add re-admits the member and records a new pair.
     await store.patchIntent("doc-1", "i-1", { state: "admitted", holder: "tab-1" });
-    expect(findOneAndUpdate.mock.calls[1][1].$set).not.toHaveProperty("onFail");
+    expect(findOneAndUpdate.mock.calls[0][1].$set).not.toHaveProperty("onFail");
+    expect(findOneAndUpdate.mock.calls[0][1].$set).toMatchObject({ postAnchor: null });
+    // The run re-admitted the member at the gate: the new pair replaces the old.
+    const fresh = { ...unenrollCall, reinstateSeq: 2 };
+    await store.patchIntent("doc-1", "i-1", {
+      state: "admitted",
+      holder: "tab-1",
+      onFail: { calls: [fresh] },
+    });
+    expect(findOneAndUpdate.mock.calls[1][1].$set).toMatchObject({ onFail: { calls: [fresh] } });
   });
 
   it("keeps the owed unenroll on the sweep's requeue (no holder): nothing re-admitted anyone", async () => {
@@ -228,7 +231,7 @@ describe("PATCH with a grant", () => {
     expect(patch.onFail).toEqual({ calls: [unenrollCall] });
   });
 
-  it("refuses a grant off admitted, a malformed grant, and an unenroll with no grant", async () => {
+  it("refuses a grant off admitted, a malformed grant, and an owed drop off admitted", async () => {
     const { postedAt: _p, ...sent } = grant;
     await handler(
       req({ state: "anchoring", holder: "tab-1", userOpHash: "0x1", grant: sent }),
@@ -245,19 +248,30 @@ describe("PATCH with a grant", () => {
     );
     expect(status).toHaveBeenLastCalledWith(400);
     await handler(
-      req({ state: "admitted", holder: "tab-1", onFail: { calls: [unenrollCall] } }),
+      req({
+        state: "anchoring",
+        holder: "tab-1",
+        userOpHash: "0x1",
+        onFail: { calls: [unenrollCall] },
+      }),
       res
     );
     expect(status).toHaveBeenLastCalledWith(400);
     expect(patchIntent).not.toHaveBeenCalled();
   });
 
-  it("takes onFail: null with a held admitted (a Retry), and refuses it with admitted from nobody", async () => {
-    await handler(req({ state: "admitted", holder: "tab-1", onFail: null }), res);
+  it("takes the owed drop on its own from the holder (recorded right after the re-admit), and refuses null with admitted", async () => {
+    await handler(
+      req({ state: "admitted", holder: "tab-1", onFail: { calls: [unenrollCall] } }),
+      res
+    );
     expect(status).toHaveBeenCalledWith(200);
-    expect(patchIntent.mock.calls[0][2]).toMatchObject({ state: "admitted", onFail: null });
+    expect(patchIntent.mock.calls[0][2]).toMatchObject({
+      state: "admitted",
+      onFail: { calls: [unenrollCall] },
+    });
     patchIntent.mockClear();
-    await handler(req({ state: "admitted", onFail: null }), res);
+    await handler(req({ state: "admitted", holder: "tab-1", onFail: null }), res);
     expect(status).toHaveBeenLastCalledWith(400);
     expect(patchIntent).not.toHaveBeenCalled();
   });

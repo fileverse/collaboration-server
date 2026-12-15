@@ -361,16 +361,11 @@ export class ShareIntentStore {
                 nextAttemptAt: null,
               }
             : {}),
-          // The unenroll a failed grant owed goes only when the caller says so:
-          // a Retry sends `onFail: null` with its re-admit, since its add
-          // reinstates that member and a late unenroll would evict them. The
-          // executor's re-admit of a row the sweep requeued sends no onFail,
-          // and the sweep's requeue itself has no holder: both keep it, with
-          // the grant still live on that row, so a run that fails before it
-          // posts a fresh grant still owes the drop.
-          ...(patch.state === "admitted" && !resealed && patch.holder && patch.onFail === null
-            ? { onFail: null }
-            : {}),
+          // A re-admit (Retry, the executor taking a requeued row, the sweep's
+          // requeue) never clears the drop a row owes: the run records a new
+          // pair the moment its add re-admits the member at the gate, which
+          // outdates the old one there, and a run that fails before that still
+          // owes the old one.
           // A final row owes the gate nothing: the staged tokens must not outlive it
           // (a settled row keeps its retention, a failed one has none).
           ...(final ? { postAnchor: null } : {}),
@@ -385,7 +380,8 @@ export class ShareIntentStore {
           ...(granting
             ? { grant: patch.grant, hadGrant: true, postAnchorAttempts: 0, nextAttemptAt: null }
             : {}),
-          ...(patch.onFail !== undefined && (granting || patch.state === "failed")
+          ...(patch.onFail !== undefined &&
+          ((patch.state === "admitted" && !!patch.holder) || patch.state === "failed")
             ? { onFail: patch.onFail }
             : {}),
           ...(final ? { grant: null } : {}),
