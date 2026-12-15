@@ -276,6 +276,13 @@ describe("PATCH with a grant", () => {
     expect(patchIntent).not.toHaveBeenCalled();
   });
 
+  it("takes an owed drop for more members than a cut's post-anchor cap (an add of five people)", async () => {
+    const calls = [1, 2, 3, 4, 5].map((n) => ({ ...unenrollCall, idHash: `h${n}` }));
+    await handler(req({ state: "admitted", holder: "tab-1", onFail: { calls } }), res);
+    expect(status).toHaveBeenLastCalledWith(200);
+    expect(patchIntent.mock.calls[0][2]).toMatchObject({ onFail: { calls } });
+  });
+
   it("refuses an unenroll call without the reinstate sequence the pair was signed for", async () => {
     const { reinstateSeq: _s, ...unsigned } = unenrollCall;
     const { postedAt: _p, ...posted } = grant;

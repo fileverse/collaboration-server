@@ -94,14 +94,17 @@ const isState = (v: unknown): v is ShareIntentRecord["state"] =>
   typeof v === "string" && (SHARE_INTENT_STATES as readonly string[]).includes(v);
 
 const MAX_POST_ANCHOR_CALLS = 4;
+// A grant names at most this many members, and the drop a row owes carries
+// one unenroll per member it let in, so both share this bound. The post-anchor
+// cap (4) is for a cut's staged revokes and must not bound an add row.
+const MAX_GRANTED_ROLES = 64;
 
 // Shape check only: the server never reads a token or calls the gate on a
 // PATCH. The worker runs these calls on the receipt (P2).
-const isPostAnchor = (v: unknown): v is ShareIntentPostAnchor => {
+const isPostAnchor = (v: unknown, maxCalls = MAX_POST_ANCHOR_CALLS): v is ShareIntentPostAnchor => {
   if (!v || typeof v !== "object") return false;
   const calls = (v as { calls?: unknown }).calls;
-  if (!Array.isArray(calls) || calls.length === 0 || calls.length > MAX_POST_ANCHOR_CALLS)
-    return false;
+  if (!Array.isArray(calls) || calls.length === 0 || calls.length > maxCalls) return false;
   return calls.every((c) => {
     if (!c || typeof c !== "object") return false;
     const call = c as Record<string, unknown>;
@@ -127,7 +130,6 @@ const isPostAnchor = (v: unknown): v is ShareIntentPostAnchor => {
   });
 };
 
-const MAX_GRANTED_ROLES = 64;
 const MAX_CID_LENGTH = 256;
 const isCid = (v: unknown): v is string =>
   typeof v === "string" && v.length > 0 && v.length <= MAX_CID_LENGTH;
@@ -263,7 +265,7 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
         // The device running the row records the drop its members owe right
         // after the gate re-admitted them (with or without the grant), and
         // reports `null` with failed when it ran the calls itself.
-        const recorded = isPostAnchor(body.onFail) && body.state === "admitted";
+        const recorded = isPostAnchor(body.onFail, MAX_GRANTED_ROLES) && body.state === "admitted";
         const tabRanIt = body.onFail === null && body.state === "failed";
         if (!recorded && !tabRanIt) {
           res.status(400).json({
