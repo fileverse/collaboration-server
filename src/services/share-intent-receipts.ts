@@ -80,7 +80,8 @@ export type FailedGrantResult = "cleared" | "retry" | "given-up" | "gone";
  * whose tab did not. The call moves no epoch and is idempotent, so a row both
  * ran is fine. A transient gate error waits out the backoff; a rejection or
  * the attempt budget clears the row and is logged, since the member then
- * stays enrolled with no voucher on chain until the owner's next cut.
+ * stays enrolled with no voucher on chain until the owner removes them or
+ * re-runs the share (a cut drops only the members it names).
  */
 export const runOnFail = async (
   row: ShareIntentWorkerRow,
@@ -92,13 +93,13 @@ export const runOnFail = async (
     onGivenUp?: (row: ShareIntentWorkerRow, reason: string) => void;
   }
 ): Promise<FailedGrantResult> => {
-  const calls = row.onFail?.calls ?? [];
-  for (const call of calls) {
-    // Re-read right before the call: a Retry since the pass listed this row
-    // re-admitted the member (the add reinstates them), and the unenroll it
-    // owed is void. The pass can take minutes across its batch.
-    const owed = await deps.store.readOwedUnenroll(row.documentId, row.id);
-    if (!owed) return "gone";
+  // Run what the row owes now, not what the pass listed: a Retry since then
+  // may have re-admitted the member and recorded a newer pair (the older one
+  // is then refused by the gate), and the pass can take minutes across its
+  // batch. Cleared only while it is still the value that ran.
+  const owed = await deps.store.readOwedUnenroll(row.documentId, row.id);
+  if (!owed) return "gone";
+  for (const call of owed.calls) {
     const result = await deps.callGate(call);
     if (result.outcome === "ok") continue;
     // For a staged revoke they mean the member is already past this call;
@@ -117,10 +118,10 @@ export const runOnFail = async (
       if (attempts < deps.maxAttempts) return "retry";
     }
     deps.onGivenUp?.(row, result.reason);
-    await deps.store.clearOnFail(row.documentId, row.id);
+    await deps.store.clearOnFail(row.documentId, row.id, owed);
     return "given-up";
   }
-  await deps.store.clearOnFail(row.documentId, row.id);
+  await deps.store.clearOnFail(row.documentId, row.id, owed);
   return "cleared";
 };
 

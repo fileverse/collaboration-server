@@ -169,7 +169,22 @@ describe("pending grants on the store", () => {
     await expect(
       store.patchIntent("doc-1", "i-1", { state: "superseded", holder: "tab-2" })
     ).rejects.toThrow(/handed out a grant/);
-    expect(findOneAndUpdate.mock.calls[0][0]).toMatchObject({ hadGrant: { $ne: true } });
+    expect(findOneAndUpdate.mock.calls[0][0]).toMatchObject({
+      hadGrant: { $ne: true },
+      onFail: null,
+    });
+  });
+
+  it("refuses to supersede a row that owes a drop with no grant yet (its run re-admitted the member, then died)", async () => {
+    findOneAndUpdate.mockReturnValue(lean(null));
+    findOne.mockReturnValue(
+      lean(
+        row({ state: "admitted", grant: null, hadGrant: false, onFail: { calls: [unenrollCall] } })
+      )
+    );
+    await expect(
+      store.patchIntent("doc-1", "i-1", { state: "superseded", holder: "tab-2" })
+    ).rejects.toThrow(/owes the gate a drop/);
   });
 
   it("lists live grants newest first with only their addresses", async () => {
@@ -342,6 +357,7 @@ describe("the worker's failed-grant pass", () => {
     error: "reverted",
     grant: null,
     hadGrant: true,
+    owesDrop: true,
     createdAt: 1,
     updatedAt: 1,
     postAnchor: null,
@@ -366,7 +382,19 @@ describe("the worker's failed-grant pass", () => {
     const callGate = vi.fn(async (): Promise<GateCallOutcome> => ({ outcome: "ok" }));
     expect(await runOnFail(failedRow(), { store: s, callGate, maxAttempts: 3 })).toBe("cleared");
     expect(callGate).toHaveBeenCalledWith(unenrollCall);
-    expect(s.clearOnFail).toHaveBeenCalledWith("doc-1", "i-1");
+    expect(s.clearOnFail).toHaveBeenCalledWith("doc-1", "i-1", { calls: [unenrollCall] });
+  });
+
+  it("runs the pair the row owes now, not the one the pass listed, and clears only that", async () => {
+    const s = store();
+    // The pass listed pair A; a Retry since then recorded pair B (a newer lift).
+    const pairB = { ...unenrollCall, reinstateSeq: 2 };
+    s.readOwedUnenroll.mockResolvedValue({ calls: [pairB] });
+    const callGate = vi.fn(async (): Promise<GateCallOutcome> => ({ outcome: "ok" }));
+    expect(await runOnFail(failedRow(), { store: s, callGate, maxAttempts: 3 })).toBe("cleared");
+    expect(callGate).toHaveBeenCalledTimes(1);
+    expect(callGate).toHaveBeenCalledWith(pairB);
+    expect(s.clearOnFail).toHaveBeenCalledWith("doc-1", "i-1", { calls: [pairB] });
   });
 
   it("waits out a gate outage with the attempt counted against the failed row, then gives up loudly", async () => {
@@ -389,7 +417,7 @@ describe("the worker's failed-grant pass", () => {
       "given-up"
     );
     expect(onGivenUp).toHaveBeenCalled();
-    expect(s.clearOnFail).toHaveBeenCalledWith("doc-1", "i-1");
+    expect(s.clearOnFail).toHaveBeenCalledWith("doc-1", "i-1", { calls: [unenrollCall] });
   });
 
   it("makes no call once a Retry re-admitted the member before its turn in the pass", async () => {

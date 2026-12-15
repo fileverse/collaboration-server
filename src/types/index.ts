@@ -379,6 +379,8 @@ export interface ShareIntentRecord {
   grant: ShareIntentGrantRecord | null;
   /** a grant was handed out on this row at some point, even if since dropped */
   hadGrant: boolean;
+  /** the row owes the gate a drop if it does not land (the calls themselves never leave the server) */
+  owesDrop: boolean;
   createdAt: number;
   updatedAt: number;
 }

@@ -31,6 +31,7 @@ const anchoring = (
   onFail: null,
   grant: null,
   hadGrant: false,
+  owesDrop: false,
   ...over,
 });
 

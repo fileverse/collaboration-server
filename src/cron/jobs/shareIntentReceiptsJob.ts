@@ -67,7 +67,7 @@ async function setupJob(): Promise<boolean> {
         maxBackoffMs: config.shareIntents.postAnchorMaxBackoffMs,
         onGivenUp: (row, reason) =>
           logger.error(
-            `[${jobName}] gave up unenrolling the members a failed grant let in: doc=${row.documentId} intent=${row.id} ${reason}. They stay enrolled at the gate with no voucher on chain until the owner's next cut.`
+            `[${jobName}] gave up unenrolling the members a failed grant let in: doc=${row.documentId} intent=${row.id} ${reason}. They stay enrolled at the gate with no voucher on chain until the owner removes them or re-runs the share.`
           ),
       });
       if (grants.scanned > 0)

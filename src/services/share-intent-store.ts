@@ -57,7 +57,8 @@ export const toShareIntentRecord = (
     | "hadGrant"
     | "createdAt"
     | "updatedAt"
-  >
+  > &
+    Partial<Pick<IShareIntent, "onFail">>
 ): ShareIntentRecord => ({
   id: row._id,
   documentId: row.documentId,
@@ -70,6 +71,9 @@ export const toShareIntentRecord = (
   error: row.error ?? null,
   grant: row.grant ? toGrantRecord(row._id, row.grant) : null,
   hadGrant: row.hadGrant === true,
+  // Whether the row owes the gate a drop (never the calls: they carry tokens).
+  // A device must not close such a row as superseded; see supersedeFilter.
+  owesDrop: row.onFail != null,
   createdAt: row.createdAt,
   updatedAt: row.updatedAt,
 });
@@ -223,9 +227,18 @@ export class ShareIntentStore {
    * worker. Only while the row is still failed: a Retry meanwhile re-admitted
    * the member and already cleared it, and must not be clobbered.
    */
-  async clearOnFail(documentId: string, intentId: string): Promise<void> {
+  /**
+   * Clears a failed row's owed drop, only while it is still the one the
+   * caller ran: a Retry in between may have recorded a newer pair, which must
+   * be run, not cleared.
+   */
+  async clearOnFail(
+    documentId: string,
+    intentId: string,
+    ran: ShareIntentPostAnchor
+  ): Promise<void> {
     await ShareIntentModel.updateOne(
-      { _id: intentId, documentId, state: "failed" },
+      { _id: intentId, documentId, state: "failed", onFail: ran },
       { $set: { onFail: null, updatedAt: Date.now() } }
     );
   }
@@ -333,7 +346,11 @@ export class ShareIntentStore {
     // member the grant let in must leave through a real cut, not a cancelled
     // add. `hadGrant`, not the live grant: a retried row has dropped its grant
     // but that member may still be at the gate.
-    const supersedeFilter = patch.state === "superseded" ? { hadGrant: { $ne: true } } : {};
+    // A row that owes a drop is refused too: its run re-admitted the member at
+    // the gate (lifting any denylist) before any grant existed, and closing it
+    // would clear the drop with nothing putting the denylist back.
+    const supersedeFilter =
+      patch.state === "superseded" ? { hadGrant: { $ne: true }, onFail: null } : {};
     const updated = await ShareIntentModel.findOneAndUpdate(
       {
         _id: intentId,
@@ -422,6 +439,9 @@ export class ShareIntentStore {
     }
     if (patch.state === "superseded" && row.hadGrant && allowedFrom.includes(row.state)) {
       throw new ShareIntentConflictError("intent handed out a grant and cannot be superseded");
+    }
+    if (patch.state === "superseded" && row.onFail != null && allowedFrom.includes(row.state)) {
+      throw new ShareIntentConflictError("intent owes the gate a drop and cannot be superseded");
     }
     if (
       leaseChecked &&
