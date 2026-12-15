@@ -387,6 +387,19 @@ describe("SessionManager", () => {
     });
   });
 
+  describe("getRotation", () => {
+    it("returns the row's Portal", async () => {
+      const row = {
+        rotatedTo: "s2", rotationEpoch: 3, rotationPayload: "p", ownerDid: "did:key:o",
+        ownerIdentityDid: null, portalAddress: "0x" + "a".repeat(40),
+      };
+      vi.mocked(SessionModel.findOne).mockReturnValue({ lean: () => Promise.resolve(row) } as any);
+      const got = await sessionManager.getRotation("doc-1", "session-1");
+      expect(got?.portalAddress).toBe(row.portalAddress);
+      expect((vi.mocked(SessionModel.findOne).mock.calls[0] as unknown[])[1]).toMatchObject({ portalAddress: 1 });
+    });
+  });
+
   // getNonTerminatedSessionsForPortal
 
   describe("getNonTerminatedSessionsForPortal", () => {

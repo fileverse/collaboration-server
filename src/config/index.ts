@@ -61,6 +61,9 @@ export const config: ServerConfig = {
     /** the gate's base URL; the reconcile worker's post-anchor calls go here (P2) */
     url: process.env.GATE_URL || undefined,
   },
+  collaborator: {
+    factoryAddress: process.env.COLLABORATOR_FACTORY_ADDRESS,
+  },
   webhook: {
     apiKey: process.env.COLLAB_WEBHOOK_API_KEY,
   },

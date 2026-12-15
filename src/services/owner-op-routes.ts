@@ -6,6 +6,13 @@ import type { MongoDBStore } from "./mongodb-store";
 import { getRoomName } from "./socket-handlers";
 import { Hex, isAddress } from "viem";
 import { getPortalOwnerAddress, bustOwnerDidCacheForPortal } from "../utils/contract";
+import {
+  collaboratorModeOn,
+  forgetMoveRecord,
+  getCollaboratorProxy,
+  readPortalFileCount,
+  readPortalOwner,
+} from "../utils/collaborator";
 import { logger } from "./logger";
 
 // Duplicated from socket-handlers.ts (not exported there); keep in sync if that changes.
@@ -61,6 +68,7 @@ export function createCollabJoinEnabledHandler(deps: OwnerOpDeps, io: AppServer)
       boundOwnerDid: session.ownerDid ?? null,
       identityToken,
       ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+      roomPortal: session.portalAddress,
     });
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
@@ -115,6 +123,7 @@ export function createWorkspaceEditTierHandler(deps: OwnerOpDeps, io: AppServer)
       boundOwnerDid: session.ownerDid ?? null,
       identityToken,
       ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+      roomPortal: session.portalAddress,
     });
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
@@ -171,6 +180,7 @@ export function createEvictEditActorsHandler(
       boundOwnerDid: session.ownerDid ?? null,
       identityToken,
       ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+      roomPortal: session.portalAddress,
     });
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
@@ -271,6 +281,7 @@ export function createDeleteDocumentHandler(deps: {
       boundOwnerIdentityDid: session.ownerIdentityDid ?? null,
       boundOwnerDid: session.ownerDid ?? null,
       identityToken, ownerToken, ownerAddress, portalAddress,
+      roomPortal: session.portalAddress,
     });
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
@@ -313,7 +324,7 @@ export function createRotationRecordHandler(deps: {
   return async (req: Request, res: Response): Promise<void> => {
     try {
       const documentId = req.params.documentId;
-      const { sessionDid, identityToken } = req.body || {};
+      const { sessionDid, identityToken, ownerToken, ownerAddress } = req.body || {};
       if (typeof sessionDid !== "string" || !sessionDid) {
         res.status(400).json({ error: "sessionDid is required" });
         return;
@@ -328,6 +339,9 @@ export function createRotationRecordHandler(deps: {
         boundOwnerIdentityDid: rotation.ownerIdentityDid,
         boundOwnerDid: rotation.ownerDid,
         identityToken,
+        ownerToken,
+        ownerAddress,
+        roomPortal: rotation.portalAddress,
       });
       if (!authorized) {
         res.status(403).json({ error: "Not the document owner" });
@@ -383,14 +397,14 @@ export function createShareContextHandler(deps: {
 
 export function createEvictWorkspaceMemberHandler(
   deps: {
-    authService: Pick<AuthService, "verifyOwnerToken">;
+    authService: Pick<AuthService, "verifyOwnerToken" | "isLocallyValid">;
     sessionManager: Pick<SessionManager, "getNonTerminatedSessionsForPortal">;
   },
   io: AppServer
 ) {
   return async (req: Request, res: Response): Promise<void> => {
     const portalAddress = req.params.portalAddress as Hex;
-    const { memberIdentityDid, ownerToken, ownerAddress } = req.body || {};
+    const { memberIdentityDid, memberKey, ownerToken, ownerAddress } = req.body || {};
 
     if (
       !validateHexAddress(portalAddress, "portalAddress") ||
@@ -399,8 +413,19 @@ export function createEvictWorkspaceMemberHandler(
       res.status(400).json({ error: "Invalid portal or owner address" });
       return;
     }
-    if (typeof memberIdentityDid !== "string" || !memberIdentityDid.startsWith("did:")) {
+    if (memberIdentityDid === undefined && memberKey === undefined) {
+      res.status(400).json({ error: "memberIdentityDid or memberKey is required" });
+      return;
+    }
+    if (
+      memberIdentityDid !== undefined &&
+      (typeof memberIdentityDid !== "string" || !memberIdentityDid.startsWith("did:"))
+    ) {
       res.status(400).json({ error: "memberIdentityDid must be a DID string" });
+      return;
+    }
+    if (memberKey !== undefined && !validateHexAddress(memberKey, "memberKey")) {
+      res.status(400).json({ error: "memberKey must be an address" });
       return;
     }
     if (typeof ownerToken !== "string" || !ownerToken) {
@@ -408,11 +433,29 @@ export function createEvictWorkspaceMemberHandler(
       return;
     }
 
+    // A token that fails locally causes no chain read.
+    if (collaboratorModeOn() && !(await deps.authService.isLocallyValid(ownerToken))) {
+      res.status(403).json({ error: "Owner token verification failed" });
+      return;
+    }
+
     // Owner-only: the presented address must BE the portal creator
     // (Portal.owner() = the workspace Admin Sub-Agent). collaboratorKeys(MSA)
     // is the shared member DID every member can sign for — it lives at a
     // different address and never passes this gate.
-    const portalOwner = await getPortalOwnerAddress(portalAddress);
+    let proxy: Hex | null;
+    let portalOwner: string | null;
+    try {
+      // A Collaborator Portal's owner is read fresh on the Collaborator client; a failed read refuses.
+      proxy = await getCollaboratorProxy(portalAddress, { fresh: true });
+      portalOwner = proxy
+        ? ((await readPortalOwner(portalAddress, { fresh: true, address: ownerAddress }))?.address ?? null)
+        : await getPortalOwnerAddress(portalAddress);
+    } catch (error) {
+      logger.warn({ err: error, portalAddress }, "Portal owner lookup failed");
+      res.status(500).json({ error: "Portal lookup failed" });
+      return;
+    }
     if (!portalOwner || portalOwner.toLowerCase() !== String(ownerAddress).toLowerCase()) {
       res.status(403).json({ error: "Not the portal owner" });
       return;
@@ -429,13 +472,17 @@ export function createEvictWorkspaceMemberHandler(
 
     bustOwnerDidCacheForPortal(portalAddress);
 
+    // A Collaborator socket carries its caller's address; a key match never reaches a rejoined person's new key.
+    const key = proxy && memberKey !== undefined ? String(memberKey).toLowerCase() : null;
     const sessions = await deps.sessionManager.getNonTerminatedSessionsForPortal(portalAddress);
     let dropped = 0;
     for (const s of sessions) {
       const roomName = getRoomName(s.documentId, s.sessionDid);
       const sockets = await io.in(roomName).fetchSockets();
       for (const sock of sockets) {
-        if (sock.data.actorIdentityDid === memberIdentityDid) {
+        const byDid = memberIdentityDid !== undefined && sock.data.actorIdentityDid === memberIdentityDid;
+        const byKey = key !== null && sock.data.workspace?.address === key;
+        if (byDid || byKey) {
           sock.disconnect(true);
           dropped++;
         }
@@ -443,5 +490,102 @@ export function createEvictWorkspaceMemberHandler(
     }
 
     res.status(200).json({ ok: true, sessions: sessions.length, dropped });
+  };
+}
+
+const MOVE_RECORD_MAX_MEMBERS = 5000;
+const MOVE_RECORD_MAX_DID_LENGTH = 512;
+
+// Portal-owner-only: which contract member each creator identity is, sent by the move before its switch and again when it finishes.
+export function createMoveRecordHandler(deps: {
+  authService: Pick<AuthService, "verifyOwnerToken" | "isLocallyValid">;
+  mongodbStore: Pick<MongoDBStore, "getMoveRecord" | "mergeMoveRecord">;
+}) {
+  return async (req: Request, res: Response): Promise<void> => {
+    const portalAddress = req.params.portalAddress as Hex;
+    const { ownerToken, ownerAddress, members } = req.body || {};
+
+    if (
+      !validateHexAddress(portalAddress, "portalAddress") ||
+      !validateHexAddress(ownerAddress, "ownerAddress")
+    ) {
+      res.status(400).json({ error: "Invalid portal or owner address" });
+      return;
+    }
+    if (typeof ownerToken !== "string" || !ownerToken) {
+      res.status(400).json({ error: "ownerToken is required" });
+      return;
+    }
+    if (!Array.isArray(members) || members.length > MOVE_RECORD_MAX_MEMBERS) {
+      res.status(400).json({ error: `members must be an array of at most ${MOVE_RECORD_MAX_MEMBERS} entries` });
+      return;
+    }
+    // A repeated identity keeps its last entry.
+    const byIdentity = new Map<string, string>();
+    for (const entry of members) {
+      const identityDid = entry?.identityDid;
+      if (typeof identityDid !== "string" || !identityDid || identityDid.length > MOVE_RECORD_MAX_DID_LENGTH) {
+        res.status(400).json({ error: `identityDid must be a non-empty string of at most ${MOVE_RECORD_MAX_DID_LENGTH} characters` });
+        return;
+      }
+      if (typeof entry.member !== "string" || !validateHexAddress(entry.member, "member")) {
+        res.status(400).json({ error: "member must be an address" });
+        return;
+      }
+      byIdentity.set(identityDid, entry.member.toLowerCase());
+    }
+
+    // A token that fails locally causes no chain read.
+    if (collaboratorModeOn() && !(await deps.authService.isLocallyValid(ownerToken))) {
+      res.status(403).json({ error: "Owner token verification failed" });
+      return;
+    }
+
+    // Owner-only, with or without a Collaborator proxy yet: the presented address must be Portal.owner(), read fresh.
+    let portalOwner: string | null;
+    try {
+      const proxy = await getCollaboratorProxy(portalAddress, { fresh: true });
+      portalOwner = proxy
+        ? ((await readPortalOwner(portalAddress, { fresh: true, address: ownerAddress }))?.address ?? null)
+        : await getPortalOwnerAddress(portalAddress, { fresh: true });
+    } catch (error) {
+      logger.warn({ err: error, portalAddress }, "Portal owner lookup failed");
+      res.status(500).json({ error: "Portal lookup failed" });
+      return;
+    }
+    if (!portalOwner || portalOwner.toLowerCase() !== String(ownerAddress).toLowerCase()) {
+      res.status(403).json({ error: "Not the portal owner" });
+      return;
+    }
+    const ownerDid = await deps.authService.verifyOwnerToken(ownerToken, portalAddress, ownerAddress as Hex);
+    if (!ownerDid) {
+      res.status(403).json({ error: "Owner token verification failed" });
+      return;
+    }
+
+    const portal = portalAddress.toLowerCase();
+    const entries = [...byIdentity].map(([identityDid, member]) => ({ identityDid, member }));
+    try {
+      // The count is taken on the first write only; a resend never changes it.
+      let fileCountAtMove: number | undefined;
+      if (!(await deps.mongodbStore.getMoveRecord(portal))) {
+        const count = await readPortalFileCount(portalAddress).catch((error) => {
+          logger.warn({ err: error, portalAddress }, "move-record-file-count-read-failed");
+          return null;
+        });
+        if (count === null) {
+          res.status(502).json({ error: "Portal file count read failed" });
+          return;
+        }
+        fileCountAtMove = Number(count);
+      }
+      await deps.mongodbStore.mergeMoveRecord(portal, entries, fileCountAtMove);
+    } catch (error) {
+      logger.error({ err: error, portalAddress }, "move-record-write-failed");
+      res.status(500).json({ error: "Move record write failed" });
+      return;
+    }
+    forgetMoveRecord(portal);
+    res.status(200).json({ ok: true });
   };
 }

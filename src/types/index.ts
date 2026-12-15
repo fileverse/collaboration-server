@@ -28,6 +28,8 @@ export interface DocumentUpdate {
   // seq > floorSeq (NOT > the snapshot's own seq) so a concurrent writer's update that
   // the snapshot author never applied is still re-served instead of orphaned.
   floorSeq?: number | null;
+  /** The agent whose socket sent this update; stored only, never served. */
+  agentAddress?: string;
 }
 
 export interface DocumentCommit {
@@ -88,6 +90,7 @@ export enum ErrorCode {
   DB_ERROR = "DB_ERROR",
   INTERNAL_ERROR = "INTERNAL_ERROR",
   WIRE_FORMAT_UNSUPPORTED = "WIRE_FORMAT_UNSUPPORTED",
+  WORKSPACE_MIGRATED = "WORKSPACE_MIGRATED",
 }
 
 // ***************************************
@@ -401,22 +404,51 @@ export interface InterServerEvents {
   ping: () => void;
 }
 
+export interface CollaboratorRoom {
+  proxy: `0x${string}`;
+  portal: `0x${string}`;
+  /** The file's name on the Portal (its appFileId). */
+  onChainName: string;
+  /** The DID pinned on the document at its first owner bind. */
+  creatorDid: string | null;
+  /** Created before the Portal moved onto its contract: the pinned DID decides nothing. */
+  preMove?: boolean;
+  /** As preMove, for a pin that recorded no Portal. */
+  preMoveNoPortal?: boolean;
+  /** The creator's identity DID proven at the first owner bind. */
+  creatorIdentityDid?: string | null;
+  /** The pin's Portal as stored. */
+  anchorPortal?: string | null;
+  /** The pin was written under the contract. */
+  contractPinned?: boolean;
+  /** The creator's member address, recorded with a pin written under the contract. */
+  ownerAddress?: string | null;
+}
+
 export interface SocketData {
   documentId: string;
   sessionDid: string;
   role: "owner" | "editor";
   authenticated: boolean;
   appType: AppType;
-  rail?: "gp" | "workspace" | "public";
-  railKind?: "gp-actor" | "workspace" | "public";
+  rail?: "gp" | "workspace" | "creator-agent" | "public";
+  railKind?: "gp-actor" | "workspace" | "creator-agent" | "public";
   actorHandle?: string;
   actorIdentityDid?: string;
   editEpoch?: number;
   lastAdmitRecheckAt?: number;
+  /** Last inbound event other than awareness, for the idle member check. */
+  lastOpAt?: number;
   /** Rail admission + per-op revocation rechecks apply (ddoc always; dsheet iff the
    *  room has a bound owner identity — legacy dsheet rooms keep legacy semantics). */
   editPlaneEnforced?: boolean;
   wireFormats?: WireFormat[];
+  /** A Collaborator room's caller, for the rechecks on open sockets. */
+  workspace?: CollaboratorRoom & { did: string; address: string };
+  // Portal of a session opened under the legacy rules; it ends once the Portal has a Collaborator contract.
+  legacyPortal?: string;
+  /** The caller's agent address, lowercased, when an agent joined; stamped on its update rows. */
+  agentAddress?: string;
 }
 
 // ***************************************
@@ -472,6 +504,7 @@ export interface ServerConfig {
     /** the gate's base URL, for the reconcile worker's post-anchor calls (P2) */
     url: string | undefined;
   };
+  collaborator: { factoryAddress?: string };
   rateLimit: {
     windowMs: number;
     max: number;

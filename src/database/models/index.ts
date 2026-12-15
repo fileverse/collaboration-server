@@ -6,6 +6,7 @@ export { DocumentMetaModel, type IDocumentMeta } from "./document-meta";
 export { DocumentMirrorModel, type IDocumentMirror } from "./document-mirror";
 export { DocumentEditEpochModel, type IDocumentEditEpoch } from "./document-edit-epoch";
 export { DocumentWireFormatModel, type IDocumentWireFormat } from "./document-wire-format";
+export { WorkspaceMoveRecordModel, type IWorkspaceMoveRecord } from "./workspace-move-record";
 export {
   ShareIntentModel,
   SHARE_INTENT_KINDS,

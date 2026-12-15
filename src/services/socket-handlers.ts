@@ -21,6 +21,8 @@ import {
   AppServer,
   AppSocket,
   AppType,
+  CollaboratorRoom,
+  SocketData,
   ErrorCode,
 } from "../types/index";
 import { requireAuth } from "./auth-middleware";
@@ -36,6 +38,19 @@ import { logger } from "./logger";
 import { normalizeWireFormats, resolveWireFormat, supportsXChaCha } from "./wire-format";
 import type { WireFormat, WireResolution } from "./wire-format";
 import { isDraining } from "./lifecycle";
+import type { WorkspaceCaller } from "./auth";
+import {
+  activeWithDid,
+  collaboratorModeOn,
+  getCollaboratorRoom,
+  isRoomOwner,
+  knownCollaboratorProxy,
+  publishedBeforeMove,
+  readCollaboratorAccount,
+  readDidOf,
+  readIsMember,
+} from "../utils/collaborator";
+import { closeMigratedSocket, legacyPortalMigrated } from "./legacy-migration";
 
 const defaultDeps: SocketHandlerDeps = {
   authService,
@@ -86,6 +101,12 @@ export function registerEventHandlers(io: AppServer): void {
       server_did: authService.getServerDid(),
       message: "Connected to collaboration server",
       server_time: Date.now(),
+    });
+
+    // Awareness renews every 15 s on an open tab, so it never counts as activity.
+    socket.use(([event], next) => {
+      if (event !== "/documents/awareness") socket.data.lastOpAt = Date.now();
+      next();
     });
 
     // Register event handlers
@@ -297,12 +318,15 @@ export async function handleAuth(
     let sessionType: "new" | "existing";
     let roomInfo: string | undefined;
     let resolvedAppType: AppType;
-    let rail: "gp" | "workspace" | "public" | undefined = undefined;
-    let railKind: "gp-actor" | "workspace" | "public" | undefined = undefined;
+    let rail: "gp" | "workspace" | "creator-agent" | "public" | undefined = undefined;
+    let railKind: "gp-actor" | "workspace" | "creator-agent" | "public" | undefined = undefined;
     let actorHandle: string | undefined = undefined;
     let admittedEditEpoch: number | undefined = undefined;
     let provenIdentityDid: string | null = null;
     let editPlaneEnforced: boolean;
+    let workspace: SocketData["workspace"];
+    let legacyOwnerToken = false;
+    let agentAddress: string | undefined = undefined;
 
     // joinOnly is strictly privilege-reducing: never create or bind a room on behalf of
     // a joiner. A workspace member's valid SHARED ownerToken would otherwise create the
@@ -344,11 +368,35 @@ export async function handleAuth(
         });
       }
 
-      const ownerDid = await authService.verifyOwnerToken(
-        args.ownerToken,
-        args.contractAddress,
-        args.ownerAddress
-      );
+      // A Collaborator room is created only by its owner, and a pinned creator stays the creator.
+      const room = await getCollaboratorRoom(documentId, args.contractAddress, acceptedDdocId(documentId, args.ddocId));
+      let ownerDid: string | null = null;
+      if (room) {
+        const caller = await authService.verifyWorkspaceToken(
+          args.ownerToken,
+          room.portal,
+          room.proxy,
+          args.ownerAddress,
+          { fresh: true }
+        );
+        if (caller && caller.kind !== "agent") {
+          const bound = { ...room, creatorDid: room.creatorDid ?? caller.did };
+          const address = args.ownerAddress.toLowerCase();
+          if (
+            await isRoomOwner(
+              bound,
+              { did: caller.did, address },
+              { fresh: true, portalOwner: caller.kind === "portalOwner" }
+            )
+          ) {
+            ownerDid = caller.did;
+            workspace = { ...bound, did: caller.did, address };
+          }
+        }
+      } else {
+        ownerDid = await authService.verifyOwnerToken(args.ownerToken, args.contractAddress, args.ownerAddress);
+        if (ownerDid && !knownCollaboratorProxy(args.contractAddress)) legacyOwnerToken = true;
+      }
 
       if (!ownerDid) {
         return callback({
@@ -378,11 +426,25 @@ export async function handleAuth(
         }
         boundOwnerIdentityDid = provenSigningDid;
         provenIdentityDid = provenSigningDid;
-      } else if (claimedAppType === "ddoc") {
+      } else if (claimedAppType === "ddoc" || room) {
         return callback({
           status: false,
           statusCode: 401,
           error: "Valid identity proof required to create a durable session",
+          errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+        });
+      }
+
+      // A draft with no Portal on its pre-move anchor opens only for the identity that created it; a failed read refuses.
+      if (
+        workspace?.preMoveNoPortal &&
+        boundOwnerIdentityDid !== workspace.creatorIdentityDid &&
+        !(await publishedBeforeMove(workspace, { fresh: true }))
+      ) {
+        return callback({
+          status: false,
+          statusCode: 403,
+          error: "Document is owned by a different creator",
           errorCode: ErrorCode.AUTH_TOKEN_INVALID,
         });
       }
@@ -405,7 +467,7 @@ export async function handleAuth(
       // (pin-at-document-creation / an owner-authenticated reclaim path) is out of scope. The
       // doc→portal *deletion* proof lives in the DeletedFile webhook (onlyCollaborator-gated).
       // See docs/architecture/edit-permission.md.
-      const { portalAddress: pinnedPortal } = await deps.mongodbStore.pinDocumentPortalIfAbsent({
+      const pinned = await deps.mongodbStore.pinDocumentPortalIfAbsent({
         documentId,
         portalAddress: args.contractAddress as string,
         ownerDid,
@@ -413,7 +475,17 @@ export async function handleAuth(
         sessionDid,
         ddocId: acceptedDdocId(documentId, args.ddocId),
         appType: claimedAppType,
+        // A room created before the move keeps its old pin, which its rightful owner never matches.
+        ...(workspace
+          ? {
+              expectedOwnerDid:
+                workspace.preMove || workspace.preMoveNoPortal ? (workspace.creatorDid ?? ownerDid) : ownerDid,
+              contractPinned: true,
+              ownerAddress: workspace.address,
+            }
+          : {}),
       });
+      const pinnedPortal = pinned.portalAddress;
 
       if (
         !pinnedPortal ||
@@ -426,6 +498,23 @@ export async function handleAuth(
           errorCode: ErrorCode.AUTH_TOKEN_INVALID,
         });
       }
+
+      // The owner check above held for this creator only; a first pin won by another DID or address refuses this create.
+      const pinnedOwnerDid = pinned.ownerDid ?? null;
+      const pinnedOwnerAddress = pinned.ownerAddress ?? null;
+      if (
+        workspace &&
+        ((pinnedOwnerDid !== null && pinnedOwnerDid !== workspace.creatorDid) ||
+          (pinnedOwnerAddress !== null && pinnedOwnerAddress !== (workspace.ownerAddress ?? workspace.address)))
+      ) {
+        return callback({
+          status: false,
+          statusCode: 403,
+          error: "Document is owned by a different creator",
+          errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+        });
+      }
+      if (workspace) workspace = { ...workspace, ownerAddress: pinnedOwnerAddress };
 
       // Terminate other sessions with socket notification
       const otherSessions = await sessionManager.getOtherNonTerminatedSessions(
@@ -507,6 +596,8 @@ export async function handleAuth(
       }
 
       let ownerDid = null;
+      let room: CollaboratorRoom | null = null;
+      let caller: WorkspaceCaller | null = null;
       if (args.ownerToken && args.ownerAddress && args.contractAddress) {
         if (!validateHexAddress(args.contractAddress, "contractAddress") ||
           !validateHexAddress(args.ownerAddress, "ownerAddress")) {
@@ -517,11 +608,29 @@ export async function handleAuth(
             errorCode: ErrorCode.INVALID_ADDRESS,
           });
         }
-        ownerDid = await authService.verifyOwnerToken(
-          args.ownerToken,
-          args.contractAddress,
-          args.ownerAddress
-        );
+        let modeKnown = true;
+        try {
+          room = existingSession.portalAddress
+            ? await getCollaboratorRoom(documentId, existingSession.portalAddress)
+            : null;
+        } catch (err) {
+          // Mode unknown: the owner token counts for nothing, so this join is at most an editor's.
+          logger.error({ err, documentId }, "collaborator-room-lookup-failed");
+          modeKnown = false;
+        }
+        if (room) {
+          if (room.portal.toLowerCase() === args.contractAddress.toLowerCase()) {
+            caller = await authService
+              .verifyWorkspaceToken(args.ownerToken, room.portal, room.proxy, args.ownerAddress, { fresh: true })
+              .catch((err) => {
+                logger.warn({ err, documentId }, "collaborator-join-verify-failed");
+                return null;
+              });
+          }
+        } else if (modeKnown) {
+          ownerDid = await authService.verifyOwnerToken(args.ownerToken, args.contractAddress, args.ownerAddress);
+          if (ownerDid && !knownCollaboratorProxy(args.contractAddress)) legacyOwnerToken = true;
+        }
       }
 
       // Rotation heal: the chain is the root of trust for the portal collab
@@ -578,6 +687,24 @@ export async function handleAuth(
         role = ownerDid === existingSession.ownerDid ? "owner" : "editor";
       }
 
+      // In a Collaborator room the contract alone names the owner, never an agent.
+      if (room) {
+        const isOwner =
+          caller !== null &&
+          caller.kind !== "agent" &&
+          (await isRoomOwner(
+            room,
+            { did: caller.did, address: String(args.ownerAddress).toLowerCase() },
+            { fresh: true, portalOwner: caller.kind === "portalOwner" }
+          ).catch((err) => {
+            logger.warn({ err, documentId }, "collaborator-owner-check-failed");
+            return false;
+          }));
+        role = isOwner ? "owner" : "editor";
+        if (caller) workspace = { ...room, did: caller.did, address: String(args.ownerAddress).toLowerCase() };
+        if (caller?.kind === "agent") agentAddress = String(args.ownerAddress).toLowerCase();
+      }
+
       // Captured pre-cap: whatever role resolution (above) already decided is "owner" —
       // the same credentials would get full owner rights via the plain (non-joinOnly)
       // path, so a joinOnly read for them is strictly privilege-reducing, never a new grant.
@@ -597,6 +724,7 @@ export async function handleAuth(
       // bound empty) is filled — once, atomically — by a proven owner, so the pre-fix
       // corpus becomes recoverable on the owner's next open. Never overwrites a real bind.
       if (
+        !room &&
         role === "owner" &&
         args.joinOnly !== true &&
         !existingSession.ownerIdentityDid &&
@@ -657,16 +785,24 @@ export async function handleAuth(
             });
           }
         } else if (
-          // Whole-team PrivateEdit: membership proof is the SHARED portal secret — the
-          // ownerToken must resolve to the session's own ownerDid (identity already told
-          // us this bearer is not the creator). A valid-but-DIFFERENT ownerToken is some
-          // other portal's owner and gets no workspace admission.
-          ownerDid &&
-          ownerDid === existingSession.ownerDid &&
+          // Whole-team edit: an active member or agent DID in a Collaborator room, else the shared portal DID.
+          (room ? caller !== null && caller.kind !== "portalOwner" : ownerDid && ownerDid === existingSession.ownerDid) &&
           (await sessionManager.getWorkspaceEditEnabled(documentId, existingSession.sessionDid)) === true
         ) {
           rail = "workspace";
           railKind = "workspace";
+          actorHandle = args.ownerAddress?.toLowerCase();
+        } else if (
+          // A member's own agent on the doc that member created; a failed read falls through to link editing.
+          room &&
+          caller?.kind === "agent" &&
+          (await isCreatorAgent(room, caller.did, String(args.ownerAddress), { fresh: true }).catch((err) => {
+            logger.warn({ err, documentId }, "collaborator-creator-agent-check-failed");
+            return false;
+          }))
+        ) {
+          rail = "creator-agent";
+          railKind = "creator-agent";
           actorHandle = args.ownerAddress?.toLowerCase();
         } else {
           // Read fresh from Mongo (an HTTP process can flip this; the in-memory copy may be
@@ -750,7 +886,11 @@ export async function handleAuth(
     socket.data.actorIdentityDid = provenIdentityDid ?? undefined;
     socket.data.editEpoch = admittedEditEpoch;
     socket.data.editPlaneEnforced = editPlaneEnforced;
+    socket.data.workspace = workspace;
+    socket.data.legacyPortal = !workspace && legacyOwnerToken ? (args.contractAddress ?? undefined) : undefined;
+    socket.data.agentAddress = agentAddress;
     socket.data.wireFormats = wireFormats;
+    socket.data.lastOpAt = Date.now();
 
     // Join the Socket.IO room
     if (args.rotationCutover && priorSessionDid && priorSessionDid !== sessionDid) {
@@ -871,14 +1011,48 @@ export async function resolveEditAdmission(
   return { ok: true, editHandle: gp.editHandle, epoch: gp.epoch };
 }
 
+// The caller is an active agent at its own address whose member created the room (the anchor's address); before the move, whose member owns the room.
+async function isCreatorAgent(
+  room: CollaboratorRoom,
+  agentDid: string,
+  agentAddress: string,
+  opts: { fresh?: boolean } = {}
+): Promise<boolean> {
+  const preMove = room.preMove || room.preMoveNoPortal;
+  if (!preMove && !room.ownerAddress) return false;
+  const account = await readCollaboratorAccount(room.proxy, agentAddress, opts);
+  if (account.did !== agentDid || !account.agent?.active) return false;
+  const member = account.agent.member;
+  if (preMove) {
+    const memberDid = await readDidOf(room.proxy, member, opts);
+    return memberDid !== "" && isRoomOwner(room, { did: memberDid, address: member }, opts);
+  }
+  if (room.ownerAddress?.toLowerCase() !== member.toLowerCase()) return false;
+  return readIsMember(room.proxy, member, opts);
+}
+
+// Every enforced non-owner is rechecked per op, and so is a Collaborator room's owner.
+function needsAdmitRecheck(socket: AppSocket): boolean {
+  return (
+    socket.data.editPlaneEnforced === true &&
+    (socket.data.role !== "owner" || socket.data.workspace !== undefined)
+  );
+}
+
 // Live per-actor edit-admission re-check against the ADMITTED context stamped at JOIN. For the
 // gp-actor rail this is per-handle: a socket is kicked iff ITS OWN handle was evicted at an epoch
 // above the one it joined under. The doc-wide minEditEpoch floor is consulted ONLY at JOIN
 // (resolveEditAdmission) — never here, so bumping it (evict/rotation) can never kick a surviving
 // co-editor. This is the offline dual of the old per-handle edit-bound poll. No gate poll.
 export async function isStillAdmitted(socket: AppSocket, deps: SocketHandlerDeps): Promise<boolean> {
-  const { rail, railKind, documentId, sessionDid, editEpoch, actorHandle } = socket.data;
+  const { rail, railKind, documentId, sessionDid, editEpoch, actorHandle, workspace } = socket.data;
   if (!documentId || !sessionDid) return false;
+  if (workspace && socket.data.role === "owner") {
+    return isRoomOwner(workspace, { did: workspace.did, address: workspace.address }).catch((err) => {
+      logger.warn({ err, documentId }, "collaborator-owner-recheck-failed");
+      return false;
+    });
+  }
   if (railKind === "gp-actor") {
     if (editEpoch === undefined || !actorHandle) return false;
     const evictedAt = await deps.mongodbStore.getEvictedHandleEpoch(documentId, actorHandle);
@@ -887,7 +1061,23 @@ export async function isStillAdmitted(socket: AppSocket, deps: SocketHandlerDeps
     // admitted. Session-termination + JOIN-floor confine the removed actor's stale editUcan.
     return !(evictedAt !== undefined && editEpoch < evictedAt);
   }
-  if (rail === "workspace") return (await deps.sessionManager.getWorkspaceEditEnabled(documentId, sessionDid)) === true;
+  if (rail === "workspace") {
+    if ((await deps.sessionManager.getWorkspaceEditEnabled(documentId, sessionDid)) !== true) return false;
+    if (!workspace) return true;
+    return readCollaboratorAccount(workspace.proxy, workspace.address)
+      .then((account) => activeWithDid(account, workspace.did))
+      .catch((err) => {
+        logger.warn({ err, documentId }, "collaborator-did-recheck-failed");
+        return false;
+      });
+  }
+  if (rail === "creator-agent") {
+    if (!workspace) return false;
+    return isCreatorAgent(workspace, workspace.did, workspace.address).catch((err) => {
+      logger.warn({ err, documentId }, "collaborator-creator-agent-recheck-failed");
+      return false;
+    });
+  }
   return (await deps.sessionManager.getCollabJoinEnabled(documentId, sessionDid)) === true;
 }
 
@@ -948,7 +1138,18 @@ export async function handleDocumentUpdate(
       });
     }
 
-    if (socket.data.role !== "owner" && socket.data.editPlaneEnforced === true) {
+    if (legacyPortalMigrated(socket)) {
+      callback({
+        status: false,
+        statusCode: 409,
+        error: "Workspace moved",
+        errorCode: ErrorCode.WORKSPACE_MIGRATED,
+      });
+      closeMigratedSocket(socket);
+      return;
+    }
+
+    if (needsAdmitRecheck(socket)) {
       const revoked = !(await isStillAdmitted(socket, deps));
       if (revoked) {
         // Ack the reason first, then drop the socket — the revoked actor must not
@@ -980,6 +1181,7 @@ export async function handleDocumentUpdate(
         commitCid: null,
         createdAt,
         sessionDid,
+        ...(socket.data.agentAddress ? { agentAddress: socket.data.agentAddress } : {}),
       });
     } catch (err) {
       if (err instanceof SessionTerminatedError) {
@@ -1049,6 +1251,11 @@ export async function handleDocumentCommit(
         error: "Only owners can create commits",
         errorCode: ErrorCode.COMMIT_UNAUTHORIZED,
       });
+    }
+    if (socket.data.workspace && !(await isStillAdmitted(socket, deps))) {
+      callback({ status: false, statusCode: 403, error: "Owner access has been revoked", errorCode: ErrorCode.EDIT_REVOKED });
+      socket.disconnect(true);
+      return;
     }
 
     const { updates, cid, ownerToken, ownerAddress, contractAddress } = args;
@@ -1239,7 +1446,7 @@ export async function handleSnapshot(
     // can already rewrite the full content through ordinary updates, so authorship grants
     // no new power — and it is what keeps an owner-absent document's log bounded. Same
     // per-op revocation check as the update path.
-    if (socket.data.role !== "owner" && socket.data.editPlaneEnforced === true) {
+    if (needsAdmitRecheck(socket)) {
       const revoked = !(await isStillAdmitted(socket, deps));
       if (revoked) {
         return callback({
@@ -1367,7 +1574,7 @@ export async function handleMirrorSnapshot(
       return callback({ status: false, statusCode: 403, error: "Not an editor", errorCode: ErrorCode.COMMIT_UNAUTHORIZED });
     }
     // Live per-actor re-check: a demoted editor holding a stale socket must not author a mirror.
-    if (socket.data.role !== "owner" && !(await isStillAdmitted(socket, deps))) {
+    if ((socket.data.role !== "owner" || socket.data.workspace) && !(await isStillAdmitted(socket, deps))) {
       callback({ status: false, statusCode: 403, error: "Edit access has been revoked", errorCode: ErrorCode.EDIT_REVOKED });
       socket.disconnect(true);
       return;
@@ -1424,6 +1631,11 @@ export async function handleSetDocumentMeta(
         errorCode: ErrorCode.COMMIT_UNAUTHORIZED,
       });
     }
+    if (socket.data.workspace && !(await isStillAdmitted(socket, deps))) {
+      callback({ status: false, statusCode: 403, error: "Owner access has been revoked", errorCode: ErrorCode.EDIT_REVOKED });
+      socket.disconnect(true);
+      return;
+    }
 
     const documentId = args.documentId || socket.data.documentId;
     const session = await sessionManager.getRuntimeSession(documentId, socket.data.sessionDid);
@@ -1447,6 +1659,9 @@ export async function handleSetDocumentMeta(
       appType: socket.data.appType,
       editLock: args.editLock,
       title: args.title,
+      // A row first written here is flagged only when it pins this owner's own contract DID, with this owner's address.
+      contractPinned: socket.data.workspace !== undefined && session.ownerDid === socket.data.workspace.did,
+      ownerAddress: socket.data.workspace?.address,
     });
 
     const roomName = getRoomName(documentId, socket.data.sessionDid);
@@ -1530,7 +1745,7 @@ export async function handleAwareness(
 
     // Post-broadcast, fire-and-forget: catches revoked-but-idle (reading, cursor-moving)
     // actors that never hit the write chokepoints. Kicks are per-actor/rail-off only.
-    if (socket.data.role !== "owner" && socket.data.editPlaneEnforced === true) {
+    if (needsAdmitRecheck(socket)) {
       const now = Date.now();
       if (now - (socket.data.lastAdmitRecheckAt ?? 0) >= ADMIT_RECHECK_INTERVAL_MS) {
         socket.data.lastAdmitRecheckAt = now;
@@ -1588,30 +1803,55 @@ export async function handleTerminateSession(
       });
     }
 
-    const ownerDid = await authService.verifyOwnerToken(
-      ownerToken,
-      contractAddress,
-      ownerAddress
-    );
-
-    if (
-      ownerDid &&
-      session.portalAddress &&
-      contractAddress &&
-      session.portalAddress.toLowerCase() === String(contractAddress).toLowerCase() &&
-      ownerDid !== session.ownerDid
-    ) {
-      await sessionManager.updateSessionOwnerDid(documentId, session.sessionDid, ownerDid);
-      session.ownerDid = ownerDid;
-    }
-
-    if (ownerDid !== session.ownerDid) {
+    // A token that fails locally causes no chain read.
+    if (collaboratorModeOn() && !(await authService.isLocallyValid(ownerToken))) {
       return callback({
         status: false,
         statusCode: 401,
         error: "Unauthorized",
         errorCode: ErrorCode.AUTH_TOKEN_INVALID,
       });
+    }
+
+    // A Collaborator room: only its owner per the contract, read fresh; no heal, no shared DID.
+    const room = session.portalAddress
+      ? await getCollaboratorRoom(documentId, session.portalAddress, null, { fresh: true })
+      : null;
+    if (room) {
+      if (!(await authService.verifyRoomOwnerToken(room, ownerToken, ownerAddress))) {
+        return callback({
+          status: false,
+          statusCode: 401,
+          error: "Unauthorized",
+          errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+        });
+      }
+    } else {
+      const ownerDid = await authService.verifyOwnerToken(
+        ownerToken,
+        contractAddress,
+        ownerAddress
+      );
+
+      if (
+        ownerDid &&
+        session.portalAddress &&
+        contractAddress &&
+        session.portalAddress.toLowerCase() === String(contractAddress).toLowerCase() &&
+        ownerDid !== session.ownerDid
+      ) {
+        await sessionManager.updateSessionOwnerDid(documentId, session.sessionDid, ownerDid);
+        session.ownerDid = ownerDid;
+      }
+
+      if (ownerDid !== session.ownerDid) {
+        return callback({
+          status: false,
+          statusCode: 401,
+          error: "Unauthorized",
+          errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+        });
+      }
     }
 
     const roomName = getRoomName(documentId, session.sessionDid);
