@@ -7,6 +7,7 @@ import {
 import { canTransition, type ShareIntentWorkerRow } from "../../services/share-intent-store";
 import type { UserOperationOutcome } from "../../utils/bundler";
 import type { GateCallOutcome } from "../../utils/gate";
+import type { ShareIntentPostAnchorCall } from "../../database/models";
 
 const anchoring = (
   id: string,
@@ -27,6 +28,10 @@ const anchoring = (
   updatedAt,
   postAnchor: null,
   postAnchorAttempts: 0,
+  onFail: null,
+  grant: null,
+  hadGrant: false,
+  owesDrop: false,
   ...over,
 });
 
@@ -394,8 +399,8 @@ describe("settleAnchoredIntents", () => {
       recordPostAnchorAttempt: vi.fn(async () => 2),
     };
     const callGate = vi.fn(
-      async (call: { epoch: number }): Promise<GateCallOutcome> =>
-        call.epoch === 9
+      async (call: ShareIntentPostAnchorCall): Promise<GateCallOutcome> =>
+        call.kind === "revoke" && call.epoch === 9
           ? { outcome: "unavailable", reason: "gate /revoke HTTP 502" }
           : { outcome: "ok" }
     );

@@ -375,8 +375,26 @@ export interface ShareIntentRecord {
   /** the ERC-4337 user-operation hash the device got from the bundler on send */
   userOpHash: string | null;
   error: string | null;
+  /** the pending grant while the row is open: the staged blob a recipient may open with */
+  grant: ShareIntentGrantRecord | null;
+  /** a grant was handed out on this row at some point, even if since dropped */
+  hadGrant: boolean;
+  /** the row owes the gate a drop if it does not land (the calls themselves never leave the server) */
+  owesDrop: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+// Wire shape of a pending grant, as the routes and the /grants namespace give it
+// to recipients. Never the staged gate calls or their tokens.
+export interface ShareIntentGrantRecord {
+  intentId: string;
+  /** the members this row vouches for: a recipient opens on this grant only as one of them */
+  idHashes: string[];
+  gateCid: string;
+  baseGateCid: string | null;
+  contentCid: string | null;
+  postedAt: number;
 }
 
 export interface InterServerEvents {

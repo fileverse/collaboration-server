@@ -1,6 +1,7 @@
 import { DocumentUpdate, DocumentCommit, AppType } from "../types/index";
 import { DocumentUpdateModel, DocumentCommitModel, CounterModel, SessionModel, DocumentMetaModel, DocumentMirrorModel, DocumentEditEpochModel, DocumentWireFormatModel, ShareIntentModel } from "../database/models";
 import { shareIntentCounterId } from "./share-intent-store";
+import { LINK_ID_RE } from "../utils/link-id";
 import { logger, perfLogger } from "./logger";
 import type { WireFormat } from "./wire-format";
 
@@ -14,9 +15,6 @@ export class SessionTerminatedError extends Error {
 const HYDRATION_SLOW_MS = 500;
 const HYDRATION_LARGE_BYTES = 2 * 1024 * 1024;
 const HYDRATION_LARGE_ROWS = 2_000;
-
-// An opaque link id, by exact shape: addresses, hashes and on-chain ids can also start with 0x.
-const LINK_ID_RE = /^0x[1-9A-HJ-NP-Za-km-z]{18}$/;
 
 export const acceptedDdocId = (documentId: string, ddocId: unknown): string | null =>
   typeof ddocId === "string" &&

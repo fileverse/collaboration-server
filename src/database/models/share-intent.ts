@@ -43,7 +43,7 @@ export type ShareIntentState = (typeof SHARE_INTENT_STATES)[number];
  * call and nothing else, so it is stored in the clear. The worker runs it on
  * the receipt when the device's tab is gone.
  */
-export interface ShareIntentPostAnchorCall {
+export interface ShareIntentRevokeCall {
   kind: "revoke";
   docId: string;
   idHash: string;
@@ -52,8 +52,41 @@ export interface ShareIntentPostAnchorCall {
   ownerUcan: string;
   identityUcan?: string;
 }
+/**
+ * The gate call a pending grant owes when its anchor never lands: drop the
+ * member the grant let in (`gate/UNENROLL`, no epoch move). Staged in `onFail`
+ * with the grant, run by the tab on failure or by the worker when the tab is gone.
+ */
+export interface ShareIntentUnenrollCall {
+  kind: "unenroll";
+  docId: string;
+  idHash: string;
+  /** the gate's reinstate sequence the pair is signed for; a later reinstate (Retry) refuses it */
+  reinstateSeq: number;
+  ownerUcan: string;
+  identityUcan?: string;
+}
+export type ShareIntentPostAnchorCall = ShareIntentRevokeCall | ShareIntentUnenrollCall;
 export interface ShareIntentPostAnchor {
   calls: ShareIntentPostAnchorCall[];
+}
+
+/**
+ * A pending grant: the staged access blob of a `members` batch, posted by the
+ * executor after it uploaded the blob and before it sent the anchor, so a
+ * recipient can open before the chain lists them. The blob is link-key
+ * encrypted on IPFS, exactly as the chain's copy; the server stores its
+ * address and never reads it. `baseGateCid` is the anchored blob the batch was
+ * built on: a recipient uses the grant only while the chain still holds that
+ * base. `grantedRoles` (idHash → role) lets a later cut know what the gate
+ * handed out when the chain never listed it. Dropped on every final state.
+ */
+export interface ShareIntentGrant {
+  gateCid: string;
+  baseGateCid: string | null;
+  contentCid: string | null;
+  grantedRoles: Record<string, "view" | "comment" | "edit">;
+  postedAt: number;
 }
 
 interface IShareIntent extends MongooseDocument {
@@ -70,6 +103,12 @@ interface IShareIntent extends MongooseDocument {
   postAnchor: ShareIntentPostAnchor | null;
   /** worker passes that tried the post-anchor calls and could not finish them */
   postAnchorAttempts: number;
+  /** the pending grant while the row is open (admitted, anchoring, anchored); null once final */
+  grant: ShareIntentGrant | null;
+  /** the gate calls owed if the row does not land (unenroll per granted member); run on `failed` */
+  onFail: ShareIntentPostAnchor | null;
+  /** a grant was handed out on this row at some point; survives the drop, so the panel can tell */
+  hadGrant: boolean;
   /** not before this does the gate pass ask again; set with each failed attempt */
   nextAttemptAt: number | null;
   /** when the receipt sweep last asked the bundler about it; round-robins the scan */
@@ -95,6 +134,9 @@ const ShareIntentSchema = new Schema<IShareIntent>({
   error: { type: String, default: null },
   postAnchor: { type: Schema.Types.Mixed, default: null },
   postAnchorAttempts: { type: Number, default: 0 },
+  grant: { type: Schema.Types.Mixed, default: null },
+  onFail: { type: Schema.Types.Mixed, default: null },
+  hadGrant: { type: Boolean, default: false },
   nextAttemptAt: { type: Number, default: null },
   sweptAt: { type: Number, default: null },
   leaseHolder: { type: String, default: null },

@@ -5,9 +5,10 @@ import { shareIntentStore } from "../../services/share-intent-store";
 import {
   settleAnchoredIntents,
   settleAnchoringIntents,
+  settleFailedGrants,
 } from "../../services/share-intent-receipts";
 import { getUserOperationOutcome, isBundlerConfigured } from "../../utils/bundler";
-import { isGateConfigured, revokeAtGate } from "../../utils/gate";
+import { callGateForIntent, isGateConfigured } from "../../utils/gate";
 import { logger } from "../../services/logger";
 
 const jobName = "SHARE_INTENT_RECEIPTS";
@@ -38,7 +39,7 @@ async function setupJob(): Promise<boolean> {
     try {
       const common = {
         store: shareIntentStore,
-        callGate: revokeAtGate,
+        callGate: callGateForIntent,
         maxAttempts: config.shareIntents.postAnchorMaxAttempts,
         now: Date.now(),
         minAgeMs: config.shareIntents.receiptMinAgeMs,
@@ -59,6 +60,19 @@ async function setupJob(): Promise<boolean> {
       if (gate.scanned > 0)
         logger.info(
           `[${jobName}] gate scanned=${gate.scanned} settled=${gate.settled} retried=${gate.retried} failed=${gate.failed}`
+        );
+      // Failed rows whose pending grant let a member in owe the gate an unenroll.
+      const grants = await settleFailedGrants({
+        ...common,
+        maxBackoffMs: config.shareIntents.postAnchorMaxBackoffMs,
+        onGivenUp: (row, reason) =>
+          logger.error(
+            `[${jobName}] gave up unenrolling the members a failed grant let in: doc=${row.documentId} intent=${row.id} ${reason}. They stay enrolled at the gate with no voucher on chain until the owner removes them or re-runs the share.`
+          ),
+      });
+      if (grants.scanned > 0)
+        logger.info(
+          `[${jobName}] grants scanned=${grants.scanned} cleared=${grants.cleared} retried=${grants.retried} givenUp=${grants.givenUp}`
         );
       done();
     } catch (err: any) {
