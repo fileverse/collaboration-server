@@ -57,6 +57,8 @@ const row = (over: Record<string, unknown> = {}) => ({
   updatedAt: 1,
   ...over,
 });
+// An opaque link id: its grant's CIDs would map it to the portal and file id.
+const OPAQUE_ID = "0xAbCdEfGhJkLmNpQrSt";
 const unenrollCall = {
   kind: "unenroll" as const,
   docId: "doc-1",
@@ -108,6 +110,21 @@ describe("pending grants on the store", () => {
       userOpHash: "0x1",
     });
     expect(findOneAndUpdate.mock.calls[1][1].$set).not.toHaveProperty("grant");
+    expect(events).toEqual([]);
+  });
+
+  it("never stores or pushes a grant on an opaque file, and keeps the owed unenroll", async () => {
+    findOneAndUpdate.mockReturnValue(lean(row({ documentId: OPAQUE_ID })));
+    await store.patchIntent(OPAQUE_ID, "i-1", {
+      state: "admitted",
+      holder: "tab-1",
+      grant,
+      onFail: { calls: [unenrollCall] },
+    });
+    const $set = findOneAndUpdate.mock.calls[0][1].$set;
+    expect($set).not.toHaveProperty("grant");
+    expect($set).not.toHaveProperty("hadGrant");
+    expect($set).toMatchObject({ onFail: { calls: [unenrollCall] } });
     expect(events).toEqual([]);
   });
 
@@ -185,6 +202,11 @@ describe("pending grants on the store", () => {
     await expect(
       store.patchIntent("doc-1", "i-1", { state: "superseded", holder: "tab-2" })
     ).rejects.toThrow(/owes the gate a drop/);
+  });
+
+  it("lists no grants for an opaque file without reading the store", async () => {
+    await expect(store.listGrants(OPAQUE_ID)).resolves.toEqual([]);
+    expect(find).not.toHaveBeenCalled();
   });
 
   it("lists live grants newest first with only their addresses", async () => {

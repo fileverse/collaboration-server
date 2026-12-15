@@ -8,6 +8,7 @@ import type {
 } from "../database/models";
 import type { ShareIntentGrantRecord, ShareIntentRecord } from "../types/index";
 import { logger } from "./logger";
+import { isLinkId } from "../utils/link-id";
 import { config } from "../config/index";
 
 // Share intents keep their own per-document counter so their seq never
@@ -182,6 +183,8 @@ export class ShareIntentStore {
    * session may read. Nothing of the row but the grant's address and base.
    */
   async listGrants(documentId: string): Promise<ShareIntentGrantRecord[]> {
+    // An opaque file never has a grant (see patchIntent).
+    if (isLinkId(documentId)) return [];
     const rows = await ShareIntentModel.find(
       {
         documentId,
@@ -341,7 +344,13 @@ export class ShareIntentStore {
     // A rewritten delta (P3 supersede) is only ever stored on an open row.
     const resealed = patch.delta !== undefined && patch.state === "admitted";
     // A grant is posted by the device running the row, on an open row only.
-    const granting = patch.grant !== undefined && patch.state === "admitted" && !!patch.holder;
+    // Never on an opaque file: the grant's CIDs are on chain next to the
+    // portal and file id, and the grants read is open to anyone with the id.
+    const granting =
+      patch.grant !== undefined &&
+      patch.state === "admitted" &&
+      !!patch.holder &&
+      !isLinkId(documentId);
     // A row that ever handed out a grant is never closed as superseded: the
     // member the grant let in must leave through a real cut, not a cancelled
     // add. `hadGrant`, not the live grant: a retried row has dropped its grant

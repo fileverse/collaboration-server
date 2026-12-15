@@ -29,7 +29,8 @@ export interface ShareIntentRouteDeps {
  * GET /documents/:documentId/grants — the document's live pending grants, for a
  * recipient without a session. An open read, as the mirror is: a grant is the
  * address of a link-key-encrypted blob, useless without the link. Anyone with
- * the doc id learns that a share is pending; nobody learns who.
+ * the doc id learns that a share is pending; nobody learns who. An opaque link
+ * id has no grants: the CIDs would map it to its on-chain file.
  */
 export function createShareIntentGrantsHandler(deps: {
   shareIntentStore: Pick<ShareIntentStore, "listGrants">;
