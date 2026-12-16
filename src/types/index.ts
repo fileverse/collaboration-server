@@ -385,16 +385,27 @@ export interface ShareIntentRecord {
   updatedAt: number;
 }
 
-// Wire shape of a pending grant, as the routes and the /grants namespace give it
-// to recipients. Never the staged gate calls or their tokens.
+// What a row says of its pending grant, on the owner's list and the PATCH
+// echo: the members it vouches for and the base it was built on. Never the
+// blob (it is served once per batch on the recipients' read), never the
+// staged gate calls or their tokens.
 export interface ShareIntentGrantRecord {
   intentId: string;
   /** the members this row vouches for: a recipient opens on this grant only as one of them */
   idHashes: string[];
-  gateCid: string;
-  baseGateCid: string | null;
-  contentCid: string | null;
+  /** SHA-256 (base64) of the anchored blob's ciphertext the batch was built on */
+  baseTag: string;
   postedAt: number;
+}
+
+// The recipients' read (GET /documents/:id/grants): one entry per distinct
+// staged blob, with the rows that vouch on it. A batch posts the same blob on
+// every add row; a stranger's refused open fetches it once.
+export interface ShareIntentGrantEnvelopeRecord {
+  baseTag: string;
+  /** the staged blob's link-key ciphertext, useless without the link key */
+  envelope: { accessBlob: string };
+  rows: ShareIntentGrantRecord[];
 }
 
 export interface InterServerEvents {

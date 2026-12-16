@@ -35,9 +35,8 @@ import type { GateCallOutcome } from "../../utils/gate";
 
 const lean = (value: unknown) => ({ lean: () => Promise.resolve(value) });
 const grant = {
-  gateCid: "bafy-staged",
-  baseGateCid: "bafy-base",
-  contentCid: "bafy-content",
+  envelope: { accessBlob: "sealed-staged" },
+  baseTag: "tag-base",
   grantedRoles: { h1: "view" as const },
   postedAt: 10,
 };
@@ -57,7 +56,8 @@ const row = (over: Record<string, unknown> = {}) => ({
   updatedAt: 1,
   ...over,
 });
-// An opaque link id: its grant's CIDs would map it to the portal and file id.
+// An opaque link id: a grant on it reads like any other, since it carries the
+// blob inline and nothing that names the on-chain file.
 const OPAQUE_ID = "0xAbCdEfGhJkLmNpQrSt";
 const unenrollCall = {
   kind: "unenroll" as const,
@@ -87,16 +87,17 @@ describe("pending grants on the store", () => {
     });
     const $set = findOneAndUpdate.mock.calls[0][1].$set;
     expect($set).toMatchObject({ grant, hadGrant: true, onFail: { calls: [unenrollCall] } });
+    // The row's record names the base and the members, never the blob.
     expect(out?.grant).toEqual({
       intentId: "i-1",
       idHashes: ["h1"],
-      gateCid: "bafy-staged",
-      baseGateCid: "bafy-base",
-      contentCid: "bafy-content",
+      baseTag: "tag-base",
       postedAt: 10,
     });
+    expect(out?.grant).not.toHaveProperty("envelope");
     expect(out?.hadGrant).toBe(true);
-    expect(events).toEqual([{ type: "grant", documentId: "doc-1", grant: out?.grant }]);
+    // The push is a bare ping: the recipient reads the blob back.
+    expect(events).toEqual([{ type: "grant", documentId: "doc-1", intentId: "i-1" }]);
   });
 
   it("ignores a grant sent without a holder or off an admitted move", async () => {
@@ -113,8 +114,8 @@ describe("pending grants on the store", () => {
     expect(events).toEqual([]);
   });
 
-  it("never stores or pushes a grant on an opaque file, and keeps the owed unenroll", async () => {
-    findOneAndUpdate.mockReturnValue(lean(row({ documentId: OPAQUE_ID })));
+  it("stores and pushes a grant on an opaque file like any other", async () => {
+    findOneAndUpdate.mockReturnValue(lean(row({ documentId: OPAQUE_ID, grant, hadGrant: true })));
     await store.patchIntent(OPAQUE_ID, "i-1", {
       state: "admitted",
       holder: "tab-1",
@@ -122,10 +123,8 @@ describe("pending grants on the store", () => {
       onFail: { calls: [unenrollCall] },
     });
     const $set = findOneAndUpdate.mock.calls[0][1].$set;
-    expect($set).not.toHaveProperty("grant");
-    expect($set).not.toHaveProperty("hadGrant");
-    expect($set).toMatchObject({ onFail: { calls: [unenrollCall] } });
-    expect(events).toEqual([]);
+    expect($set).toMatchObject({ grant, hadGrant: true, onFail: { calls: [unenrollCall] } });
+    expect(events).toEqual([{ type: "grant", documentId: OPAQUE_ID, intentId: "i-1" }]);
   });
 
   it("drops the grant on every final state and announces the drop for a row that had one", async () => {
@@ -204,33 +203,48 @@ describe("pending grants on the store", () => {
     ).rejects.toThrow(/owes the gate a drop/);
   });
 
-  it("lists no grants for an opaque file without reading the store", async () => {
-    await expect(store.listGrants(OPAQUE_ID)).resolves.toEqual([]);
-    expect(find).not.toHaveBeenCalled();
-  });
-
-  it("lists live grants newest first with only their addresses", async () => {
+  it("lists live grants newest first, one entry per staged blob, with the rows that vouch on it", async () => {
     find.mockReturnValue({
       sort: () => ({
         lean: () =>
           Promise.resolve([
-            { _id: "i-2", seq: 2, grant: { ...grant, gateCid: "bafy-2" } },
+            // a later batch's blob
+            {
+              _id: "i-3",
+              seq: 3,
+              grant: { ...grant, envelope: { accessBlob: "sealed-later" }, baseTag: "tag-2" },
+            },
+            // two add rows of one batch carry the same blob: served once
+            { _id: "i-2", seq: 2, grant: { ...grant, grantedRoles: { h2: "comment" } } },
             { _id: "i-1", seq: 1, grant },
           ]),
       }),
     });
-    const grants = await store.listGrants("doc-1");
+    const grants = await store.listGrants(OPAQUE_ID);
     expect(find.mock.calls[0][0]).toEqual({
-      documentId: "doc-1",
+      documentId: OPAQUE_ID,
       state: { $in: ["admitted", "anchoring", "anchored"] },
       grant: { $ne: null },
       "grant.postedAt": { $gt: expect.any(Number) },
     });
-    expect(grants.map((g) => g.gateCid)).toEqual(["bafy-2", "bafy-staged"]);
-    // The recipient learns which idHashes the row vouches for, never the roles.
-    expect(grants[0].idHashes).toEqual(["h1"]);
-    expect(grants[0]).not.toHaveProperty("grantedRoles");
-    expect(grants[0]).not.toHaveProperty("onFail");
+    expect(grants).toEqual([
+      {
+        baseTag: "tag-2",
+        envelope: { accessBlob: "sealed-later" },
+        rows: [{ intentId: "i-3", idHashes: ["h1"], baseTag: "tag-2", postedAt: 10 }],
+      },
+      {
+        baseTag: "tag-base",
+        envelope: { accessBlob: "sealed-staged" },
+        rows: [
+          { intentId: "i-2", idHashes: ["h2"], baseTag: "tag-base", postedAt: 10 },
+          { intentId: "i-1", idHashes: ["h1"], baseTag: "tag-base", postedAt: 10 },
+        ],
+      },
+    ]);
+    // The recipient learns which idHashes a row vouches for, never the roles.
+    expect(JSON.stringify(grants)).not.toContain("grantedRoles");
+    expect(JSON.stringify(grants)).not.toContain("onFail");
   });
 });
 
@@ -297,6 +311,26 @@ describe("PATCH with a grant", () => {
     expect(patchIntent).not.toHaveBeenCalled();
   });
 
+  it("refuses an envelope that is not the ciphertext alone (the owner's sealed envelope would name the gate file)", async () => {
+    const { postedAt: _p, ...sent } = grant;
+    for (const envelope of [
+      { accessBlob: "sealed", ownerPermissionSet: "owner-sealed" },
+      { accessBlob: "" },
+      { accessBlob: "x".repeat(1_048_577) },
+      "sealed",
+      {},
+    ]) {
+      await handler(req({ state: "admitted", holder: "tab-1", grant: { ...sent, envelope } }), res);
+      expect(status).toHaveBeenLastCalledWith(400);
+    }
+    await handler(
+      req({ state: "admitted", holder: "tab-1", grant: { ...sent, baseTag: "" } }),
+      res
+    );
+    expect(status).toHaveBeenLastCalledWith(400);
+    expect(patchIntent).not.toHaveBeenCalled();
+  });
+
   it("takes the owed drop on its own from the holder (recorded right after the re-admit), and refuses null with admitted", async () => {
     await handler(
       req({ state: "admitted", holder: "tab-1", onFail: { calls: [unenrollCall] } }),
@@ -345,12 +379,9 @@ describe("GET /documents/:id/grants", () => {
     const res = { status } as unknown as Response;
     const listGrants = vi.fn(async () => [
       {
-        intentId: "i-1",
-        idHashes: ["h1"],
-        gateCid: "bafy",
-        baseGateCid: null,
-        contentCid: null,
-        postedAt: 1,
+        baseTag: "tag-base",
+        envelope: { accessBlob: "sealed" },
+        rows: [{ intentId: "i-1", idHashes: ["h1"], baseTag: "tag-base", postedAt: 1 }],
       },
     ]);
     const isTombstoned = vi.fn(async (id: string) => id === "gone");

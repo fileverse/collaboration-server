@@ -27,10 +27,11 @@ export interface ShareIntentRouteDeps {
 
 /**
  * GET /documents/:documentId/grants — the document's live pending grants, for a
- * recipient without a session. An open read, as the mirror is: a grant is the
- * address of a link-key-encrypted blob, useless without the link. Anyone with
- * the doc id learns that a share is pending; nobody learns who. An opaque link
- * id has no grants: the CIDs would map it to its on-chain file.
+ * recipient without a session. An open read, as the mirror is: a grant is a
+ * link-key-encrypted blob, useless without the link, served inline and never
+ * by address (a CID would map an opaque link id to its on-chain file). Anyone
+ * with the doc id learns that a share is pending and the next blob a few
+ * seconds before the anchor serves it; nobody learns who.
  */
 export function createShareIntentGrantsHandler(deps: {
   shareIntentStore: Pick<ShareIntentStore, "listGrants">;
@@ -131,17 +132,31 @@ const isPostAnchor = (v: unknown, maxCalls = MAX_POST_ANCHOR_CALLS): v is ShareI
   });
 };
 
-const MAX_CID_LENGTH = 256;
-const isCid = (v: unknown): v is string =>
-  typeof v === "string" && v.length > 0 && v.length <= MAX_CID_LENGTH;
+// A sealed blob is one base64 string: a voucher is under 1 KB, and the grant
+// names at most 64 members. One megabyte is far above any batch.
+const MAX_ACCESS_BLOB_LENGTH = 1_048_576;
+// base64 SHA-256
+const MAX_BASE_TAG_LENGTH = 64;
 
-// Shape check only: the server stores the blob's address and never fetches it.
+// The envelope is the link-key ciphertext alone. The owner's sealed envelope
+// also carries the owner recovery fields, and the gate file on IPFS is the
+// JSON of that whole object: posting it unchanged would let anyone recompute
+// the gate file's CID. Any other key is refused.
+const isEnvelope = (v: unknown): v is ShareIntentGrant["envelope"] => {
+  if (!v || typeof v !== "object") return false;
+  const keys = Object.keys(v as object);
+  if (keys.length !== 1 || keys[0] !== "accessBlob") return false;
+  const blob = (v as { accessBlob: unknown }).accessBlob;
+  return typeof blob === "string" && blob.length > 0 && blob.length <= MAX_ACCESS_BLOB_LENGTH;
+};
+
+// Shape check only: the server stores the blob and never opens it.
 const isGrant = (v: unknown): v is Omit<ShareIntentGrant, "postedAt"> => {
   if (!v || typeof v !== "object") return false;
   const g = v as Record<string, unknown>;
-  if (!isCid(g.gateCid)) return false;
-  if (g.baseGateCid !== null && !isCid(g.baseGateCid)) return false;
-  if (g.contentCid !== null && !isCid(g.contentCid)) return false;
+  if (!isEnvelope(g.envelope)) return false;
+  if (typeof g.baseTag !== "string" || !g.baseTag || g.baseTag.length > MAX_BASE_TAG_LENGTH)
+    return false;
   if (!g.grantedRoles || typeof g.grantedRoles !== "object") return false;
   const roles = Object.entries(g.grantedRoles as Record<string, unknown>);
   if (roles.length === 0 || roles.length > MAX_GRANTED_ROLES) return false;

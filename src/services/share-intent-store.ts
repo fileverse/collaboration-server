@@ -6,9 +6,13 @@ import type {
   ShareIntentPostAnchor,
   ShareIntentState,
 } from "../database/models";
-import type { ShareIntentGrantRecord, ShareIntentRecord } from "../types/index";
+import type {
+  ShareIntentGrantEnvelopeRecord,
+  ShareIntentGrantRecord,
+  ShareIntentRecord,
+} from "../types/index";
+import { createHash } from "node:crypto";
 import { logger } from "./logger";
-import { isLinkId } from "../utils/link-id";
 import { config } from "../config/index";
 
 // Share intents keep their own per-document counter so their seq never
@@ -79,21 +83,47 @@ export const toShareIntentRecord = (
   updatedAt: row.updatedAt,
 });
 
-// What a recipient may see of a grant: the blob's address, its base and the
-// idHashes the row vouches for (the staged blob is the whole batch's, so a
-// recipient must only open as a member this row's onFail can drop). The roles
-// and the staged gate calls stay on the row.
+// What a row says of its grant: its base and the idHashes the row vouches for
+// (the staged blob is the whole batch's, so a recipient must only open as a
+// member this row's onFail can drop). The blob itself is served once per batch
+// by listGrants; the roles and the staged gate calls stay on the row.
 export const toGrantRecord = (
   intentId: string,
   grant: ShareIntentGrant
 ): ShareIntentGrantRecord => ({
   intentId,
   idHashes: Object.keys(grant.grantedRoles ?? {}),
-  gateCid: grant.gateCid,
-  baseGateCid: grant.baseGateCid ?? null,
-  contentCid: grant.contentCid ?? null,
+  baseTag: grant.baseTag,
   postedAt: grant.postedAt,
 });
+
+/** The key one staged blob is served under, whatever rows carry it. */
+const envelopeKey = (accessBlob: string): string =>
+  createHash("sha256").update(accessBlob, "utf8").digest("base64");
+
+/**
+ * The recipients' read: every live blob once, newest first, with the rows
+ * that vouch on it (newest first). A batch posts the same blob on each of its
+ * add rows; serving it per row made a five-person share five copies.
+ */
+export const groupGrants = (
+  rows: Array<{ _id: string; seq: number; grant: ShareIntentGrant }>
+): ShareIntentGrantEnvelopeRecord[] => {
+  const byEnvelope = new Map<string, ShareIntentGrantEnvelopeRecord>();
+  for (const row of [...rows].sort((a, b) => b.seq - a.seq)) {
+    const accessBlob = row.grant.envelope?.accessBlob;
+    if (typeof accessBlob !== "string" || !accessBlob) continue;
+    const key = envelopeKey(accessBlob);
+    const entry = byEnvelope.get(key) ?? {
+      baseTag: row.grant.baseTag,
+      envelope: { accessBlob },
+      rows: [],
+    };
+    entry.rows.push(toGrantRecord(row._id, row.grant));
+    byEnvelope.set(key, entry);
+  }
+  return [...byEnvelope.values()];
+};
 
 /** How long a posted grant is served; the app's pendingGrant strategy keeps the same bound. */
 export const GRANT_TTL_MS = 60 * 60_000;
@@ -101,8 +131,9 @@ export const GRANT_TTL_MS = 60 * 60_000;
 /** Rows whose grant a recipient may still open with. */
 export const GRANT_LIVE_STATES: readonly ShareIntentState[] = ["admitted", "anchoring", "anchored"];
 
+// The push carries no blob: a recipient re-reads the grants on it.
 export type ShareIntentGrantEvent =
-  | { type: "grant"; documentId: string; grant: ShareIntentGrantRecord }
+  | { type: "grant"; documentId: string; intentId: string }
   | { type: "grant-gone"; documentId: string; intentId: string };
 
 export interface CreateShareIntentInput {
@@ -179,12 +210,12 @@ export class ShareIntentStore {
   }
 
   /**
-   * The document's live grants, newest first: what a recipient without a
-   * session may read. Nothing of the row but the grant's address and base.
+   * The document's live grants, one entry per staged blob, newest first: what
+   * a recipient without a session may read. Nothing of a row but its base and
+   * the idHashes it vouches for. An opaque link id reads the same as a ddocId:
+   * the blob is inline, so nothing here names the on-chain file.
    */
-  async listGrants(documentId: string): Promise<ShareIntentGrantRecord[]> {
-    // An opaque file never has a grant (see patchIntent).
-    if (isLinkId(documentId)) return [];
+  async listGrants(documentId: string): Promise<ShareIntentGrantEnvelopeRecord[]> {
     const rows = await ShareIntentModel.find(
       {
         documentId,
@@ -199,9 +230,11 @@ export class ShareIntentStore {
     )
       .sort({ seq: -1 })
       .lean();
-    return (rows as Pick<IShareIntent, "_id" | "grant">[])
-      .filter((r) => r.grant)
-      .map((r) => toGrantRecord(r._id, r.grant as ShareIntentGrant));
+    return groupGrants(
+      (rows as Pick<IShareIntent, "_id" | "seq" | "grant">[])
+        .filter((r) => r.grant)
+        .map((r) => ({ _id: r._id, seq: r.seq, grant: r.grant as ShareIntentGrant }))
+    );
   }
 
   /**
@@ -344,13 +377,7 @@ export class ShareIntentStore {
     // A rewritten delta (P3 supersede) is only ever stored on an open row.
     const resealed = patch.delta !== undefined && patch.state === "admitted";
     // A grant is posted by the device running the row, on an open row only.
-    // Never on an opaque file: the grant's CIDs are on chain next to the
-    // portal and file id, and the grants read is open to anyone with the id.
-    const granting =
-      patch.grant !== undefined &&
-      patch.state === "admitted" &&
-      !!patch.holder &&
-      !isLinkId(documentId);
+    const granting = patch.grant !== undefined && patch.state === "admitted" && !!patch.holder;
     // A row that ever handed out a grant is never closed as superseded: the
     // member the grant let in must leave through a real cut, not a cancelled
     // add. `hadGrant`, not the live grant: a retried row has dropped its grant
@@ -429,7 +456,7 @@ export class ShareIntentStore {
     if (updated) {
       const record = toShareIntentRecord(updated as IShareIntent);
       if (granting && record.grant) {
-        this.grantListener?.({ type: "grant", documentId, grant: record.grant });
+        this.grantListener?.({ type: "grant", documentId, intentId });
       } else if (final && record.hadGrant) {
         // The update cleared the grant in the same write, so `hadGrant` is the
         // signal. A row that failed, was retried without a new grant and failed
@@ -472,10 +499,14 @@ export class ShareIntentStore {
     documentId: string,
     opts: ListShareIntentsOptions = {}
   ): Promise<ShareIntentRecord[]> {
-    const rows = await ShareIntentModel.find({
-      documentId,
-      ...(opts.includeSettled ? {} : { state: { $nin: ["settled", "superseded"] } }),
-    })
+    const rows = await ShareIntentModel.find(
+      {
+        documentId,
+        ...(opts.includeSettled ? {} : { state: { $nin: ["settled", "superseded"] } }),
+      },
+      // The blob is the recipients' read; the owner's list never carries it.
+      { "grant.envelope": 0 }
+    )
       .sort({ seq: 1 })
       .lean();
     return (rows as IShareIntent[]).map(toShareIntentRecord);
@@ -517,11 +548,14 @@ export class ShareIntentStore {
     cutoffMs: number,
     limit: number
   ): Promise<ShareIntentWorkerRow[]> {
-    const rows = await ShareIntentModel.find({
-      ...match,
-      updatedAt: { $lt: cutoffMs },
-      $or: [{ sweptAt: null }, { sweptAt: { $lt: cutoffMs } }],
-    })
+    const rows = await ShareIntentModel.find(
+      {
+        ...match,
+        updatedAt: { $lt: cutoffMs },
+        $or: [{ sweptAt: null }, { sweptAt: { $lt: cutoffMs } }],
+      },
+      { "grant.envelope": 0 }
+    )
       .sort({ sweptAt: 1, updatedAt: 1 })
       .limit(limit)
       .lean();

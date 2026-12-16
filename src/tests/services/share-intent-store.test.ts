@@ -232,14 +232,18 @@ describe("ShareIntentStore", () => {
     };
     find.mockReturnValue(chain);
     const out = await store.listAnchoredOlderThan(40, 10, 100);
-    expect(find).toHaveBeenCalledWith({
-      state: "anchored",
-      postAnchor: { $ne: null },
-      updatedAt: { $lt: 40 },
-      $or: [{ sweptAt: null }, { sweptAt: { $lt: 40 } }],
-      // a row inside its backoff is left out by the query, so it never takes the page
-      $and: [{ $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: 100 } }] }],
-    });
+    expect(find).toHaveBeenCalledWith(
+      {
+        state: "anchored",
+        postAnchor: { $ne: null },
+        updatedAt: { $lt: 40 },
+        $or: [{ sweptAt: null }, { sweptAt: { $lt: 40 } }],
+        // a row inside its backoff is left out by the query, so it never takes the page
+        $and: [{ $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: 100 } }] }],
+      },
+      // the worker never needs the staged blob
+      { "grant.envelope": 0 }
+    );
     expect(chain.sort).toHaveBeenCalledWith({ sweptAt: 1, updatedAt: 1 });
     expect(out[0]).toMatchObject({ id: "i-1", postAnchorAttempts: 2, postAnchor: { calls: [] } });
   });
@@ -329,15 +333,19 @@ describe("ShareIntentStore", () => {
     };
     find.mockReturnValue(chain);
     const out = await store.listIntents("doc-1");
-    expect(find).toHaveBeenCalledWith({
-      documentId: "doc-1",
-      state: { $nin: ["settled", "superseded"] },
-    });
+    expect(find).toHaveBeenCalledWith(
+      {
+        documentId: "doc-1",
+        state: { $nin: ["settled", "superseded"] },
+      },
+      // the owner's list never carries the staged blob
+      { "grant.envelope": 0 }
+    );
     expect(chain.sort).toHaveBeenCalledWith({ seq: 1 });
     expect(out[0].id).toBe("i-1");
 
     await store.listIntents("doc-1", { includeSettled: true });
-    expect(find).toHaveBeenLastCalledWith({ documentId: "doc-1" });
+    expect(find).toHaveBeenLastCalledWith({ documentId: "doc-1" }, { "grant.envelope": 0 });
   });
 
   it("markSwept stamps the given intents and skips an empty list", async () => {

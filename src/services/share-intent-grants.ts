@@ -1,5 +1,4 @@
 import type { Namespace, Server } from "socket.io";
-import type { ShareIntentGrantRecord } from "../types/index";
 import type { ShareIntentGrantEvent, ShareIntentStore } from "./share-intent-store";
 import { logger } from "./logger";
 
@@ -7,16 +6,17 @@ import { logger } from "./logger";
 // joins the room for that doc id and hears when a pending grant is set or
 // dropped, so a page already on the access screen opens without a reload.
 // It is outside the default namespace's auth middleware on purpose: the
-// recipient has no session yet, and the room carries only grant addresses
-// (link-key-encrypted blobs on IPFS), never the staged gate calls. A socket
-// here sends nothing but join and leave.
+// recipient has no session yet. The room carries a bare ping (the row's id):
+// the blob is read back from GET /documents/:id/grants, so nothing of size
+// and nothing of the staged gate calls travels here. A socket sends nothing
+// but join and leave.
 
 export interface GrantsClientToServerEvents {
   join: (documentId: unknown) => void;
   leave: (documentId: unknown) => void;
 }
 export interface GrantsServerToClientEvents {
-  grant: (grant: ShareIntentGrantRecord) => void;
+  grant: (payload: { intentId: string }) => void;
   "grant-gone": (payload: { intentId: string }) => void;
 }
 
@@ -56,8 +56,7 @@ export const attachShareIntentGrants = (
     });
   });
   store.setGrantListener((event: ShareIntentGrantEvent) => {
-    if (event.type === "grant") nsp.to(event.documentId).emit("grant", event.grant);
-    else nsp.to(event.documentId).emit("grant-gone", { intentId: event.intentId });
+    nsp.to(event.documentId).emit(event.type, { intentId: event.intentId });
   });
   return nsp;
 };

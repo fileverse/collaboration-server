@@ -74,17 +74,20 @@ export interface ShareIntentPostAnchor {
 /**
  * A pending grant: the staged access blob of a `members` batch, posted by the
  * executor after it uploaded the blob and before it sent the anchor, so a
- * recipient can open before the chain lists them. The blob is link-key
- * encrypted on IPFS, exactly as the chain's copy; the server stores its
- * address and never reads it. `baseGateCid` is the anchored blob the batch was
- * built on: a recipient uses the grant only while the chain still holds that
- * base. `grantedRoles` (idHash → role) lets a later cut know what the gate
- * handed out when the chain never listed it. Dropped on every final state.
+ * recipient can open before the chain lists them. The blob travels inline,
+ * never by address: a CID would map an opaque link id to its on-chain file
+ * (the portal's events carry the gate CID in clear) and this read is open to
+ * anyone with the id. `envelope` is the link-key ciphertext alone, exactly
+ * what the apps coordinator's bundle serves after the anchor; the server never
+ * reads it. `baseTag` is the SHA-256 (base64) of the anchored blob's ciphertext
+ * the batch was built on: a recipient uses the grant only while the blob it
+ * holds has that tag. `grantedRoles` (idHash → role) lets a later cut know what
+ * the gate handed out when the chain never listed it. Dropped on every final
+ * state.
  */
 export interface ShareIntentGrant {
-  gateCid: string;
-  baseGateCid: string | null;
-  contentCid: string | null;
+  envelope: { accessBlob: string };
+  baseTag: string;
   grantedRoles: Record<string, "view" | "comment" | "edit">;
   postedAt: number;
 }
