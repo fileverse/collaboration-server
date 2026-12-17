@@ -4,11 +4,9 @@ import type { ShareIntentRecord } from "../types/index";
 import type { AuthService } from "./auth";
 import type { SessionManager } from "./session-manager";
 import { ShareIntentConflictError, type ShareIntentStore } from "./share-intent-store";
-import type { MongoDBStore } from "./mongodb-store";
 import {
   SHARE_INTENT_KINDS,
   SHARE_INTENT_STATES,
-  type ShareIntentGrant,
   type ShareIntentPostAnchor,
 } from "../database/models";
 import { logger } from "./logger";
@@ -23,33 +21,6 @@ export interface ShareIntentRouteDeps {
   authService: Pick<AuthService, "verifyOwnerOp">;
   sessionManager: Pick<SessionManager, "getSession">;
   shareIntentStore: Pick<ShareIntentStore, "createIntent" | "patchIntent" | "listIntents">;
-}
-
-/**
- * GET /documents/:documentId/grants — the document's live pending grants, for a
- * recipient without a session. An open read, as the mirror is: a grant is the
- * address of a link-key-encrypted blob, useless without the link. Anyone with
- * the doc id learns that a share is pending; nobody learns who. An opaque link
- * id has no grants: the CIDs would map it to its on-chain file.
- */
-export function createShareIntentGrantsHandler(deps: {
-  shareIntentStore: Pick<ShareIntentStore, "listGrants">;
-  mongodbStore: Pick<MongoDBStore, "isTombstoned">;
-}) {
-  return async (req: Request, res: Response): Promise<void> => {
-    try {
-      const documentId = req.params.documentId;
-      if (await deps.mongodbStore.isTombstoned(documentId)) {
-        res.status(404).json({ error: "Not found" });
-        return;
-      }
-      const grants = await deps.shareIntentStore.listGrants(documentId);
-      res.status(200).json({ ok: true, grants });
-    } catch (error) {
-      logger.error({ err: error }, "[share-intent:grants] failed");
-      res.status(500).json({ error: "share intent grants failed" });
-    }
-  };
 }
 
 // Session lookup + owner proof, shared by the three routes. Writes the 404/403
@@ -95,62 +66,33 @@ const isState = (v: unknown): v is ShareIntentRecord["state"] =>
   typeof v === "string" && (SHARE_INTENT_STATES as readonly string[]).includes(v);
 
 const MAX_POST_ANCHOR_CALLS = 4;
-// A grant names at most this many members, and the drop a row owes carries
-// one unenroll per member it let in, so both share this bound. The post-anchor
-// cap (4) is for a cut's staged revokes and must not bound an add row.
-const MAX_GRANTED_ROLES = 64;
 
 // Shape check only: the server never reads a token or calls the gate on a
 // PATCH. The worker runs these calls on the receipt (P2).
-const isPostAnchor = (v: unknown, maxCalls = MAX_POST_ANCHOR_CALLS): v is ShareIntentPostAnchor => {
+const isPostAnchor = (v: unknown): v is ShareIntentPostAnchor => {
   if (!v || typeof v !== "object") return false;
   const calls = (v as { calls?: unknown }).calls;
-  if (!Array.isArray(calls) || calls.length === 0 || calls.length > maxCalls) return false;
+  if (!Array.isArray(calls) || calls.length === 0 || calls.length > MAX_POST_ANCHOR_CALLS)
+    return false;
   return calls.every((c) => {
     if (!c || typeof c !== "object") return false;
     const call = c as Record<string, unknown>;
-    const tokens =
+    return (
+      call.kind === "revoke" &&
       typeof call.docId === "string" &&
       call.docId.length > 0 &&
       typeof call.idHash === "string" &&
       call.idHash.length > 0 &&
+      Number.isInteger(call.epoch) &&
+      (call.epoch as number) >= 1 &&
+      typeof call.addToDenylist === "boolean" &&
       typeof call.ownerUcan === "string" &&
       call.ownerUcan.length > 0 &&
       // the identity proof is optional at the gate (legacy docs have no binding)
       (call.identityUcan === undefined ||
-        (typeof call.identityUcan === "string" && call.identityUcan.length > 0));
-    if (!tokens) return false;
-    if (call.kind === "unenroll")
-      return Number.isInteger(call.reinstateSeq) && (call.reinstateSeq as number) >= 0;
-    return (
-      call.kind === "revoke" &&
-      Number.isInteger(call.epoch) &&
-      (call.epoch as number) >= 1 &&
-      typeof call.addToDenylist === "boolean"
+        (typeof call.identityUcan === "string" && call.identityUcan.length > 0))
     );
   });
-};
-
-const MAX_CID_LENGTH = 256;
-const isCid = (v: unknown): v is string =>
-  typeof v === "string" && v.length > 0 && v.length <= MAX_CID_LENGTH;
-
-// Shape check only: the server stores the blob's address and never fetches it.
-const isGrant = (v: unknown): v is Omit<ShareIntentGrant, "postedAt"> => {
-  if (!v || typeof v !== "object") return false;
-  const g = v as Record<string, unknown>;
-  if (!isCid(g.gateCid)) return false;
-  if (g.baseGateCid !== null && !isCid(g.baseGateCid)) return false;
-  if (g.contentCid !== null && !isCid(g.contentCid)) return false;
-  if (!g.grantedRoles || typeof g.grantedRoles !== "object") return false;
-  const roles = Object.entries(g.grantedRoles as Record<string, unknown>);
-  if (roles.length === 0 || roles.length > MAX_GRANTED_ROLES) return false;
-  return roles.every(
-    ([idHash, role]) =>
-      idHash.length > 0 &&
-      idHash.length <= 128 &&
-      (role === "view" || role === "comment" || role === "edit")
-  );
 };
 
 /** POST /documents/:documentId/intents — body { sessionDid, identityToken, intent } */
@@ -256,25 +198,6 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
         res.status(400).json({ error: "delta must be a string and is taken with admitted only" });
         return;
       }
-      // A pending grant is posted by the device running the row, with the
-      // unenroll it owes if the row does not land.
-      if (body.grant !== undefined && (!isGrant(body.grant) || body.state !== "admitted")) {
-        res.status(400).json({ error: "grant is invalid or not taken with admitted" });
-        return;
-      }
-      if (body.onFail !== undefined) {
-        // The device running the row records the drop its members owe right
-        // after the gate re-admitted them (with or without the grant), and
-        // reports `null` with failed when it ran the calls itself.
-        const recorded = isPostAnchor(body.onFail, MAX_GRANTED_ROLES) && body.state === "admitted";
-        const tabRanIt = body.onFail === null && body.state === "failed";
-        if (!recorded && !tabRanIt) {
-          res.status(400).json({
-            error: "onFail is taken with admitted from the holder, or as null with failed",
-          });
-          return;
-        }
-      }
 
       if (!(await authorizeOwner(deps, "patch", documentId, body, res))) return;
 
@@ -286,17 +209,6 @@ export function createShareIntentPatchHandler(deps: ShareIntentRouteDeps) {
         ...(body.error !== undefined ? { error: body.error as string | null } : {}),
         ...(body.postAnchor !== undefined
           ? { postAnchor: body.postAnchor as ShareIntentPostAnchor | null }
-          : {}),
-        ...(body.grant !== undefined
-          ? {
-              grant: {
-                ...(body.grant as Omit<ShareIntentGrant, "postedAt">),
-                postedAt: Date.now(),
-              },
-            }
-          : {}),
-        ...(body.onFail !== undefined
-          ? { onFail: body.onFail as ShareIntentPostAnchor | null }
           : {}),
       });
       if (!updated) {

@@ -15,7 +15,4 @@ export {
   type ShareIntentState,
   type ShareIntentPostAnchor,
   type ShareIntentPostAnchorCall,
-  type ShareIntentRevokeCall,
-  type ShareIntentUnenrollCall,
-  type ShareIntentGrant,
 } from "./share-intent";
