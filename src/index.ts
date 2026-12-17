@@ -29,14 +29,6 @@ import { createRotateSessionHandler } from "./services/rotate-route";
 import { rotationCoordinator } from "./services/rotation-coordinator";
 import { createFlushHandler } from "./services/flush-route";
 import { createDeletedFileWebhookHandler } from "./services/deleted-file-webhook";
-import {
-  createShareIntentCreateHandler,
-  createShareIntentPatchHandler,
-  createShareIntentListHandler,
-  createShareIntentGrantsHandler,
-} from "./services/share-intent-routes";
-import { attachShareIntentGrants } from "./services/share-intent-grants";
-import { shareIntentStore } from "./services/share-intent-store";
 import { markDraining } from "./services/lifecycle";
 import { createLightNode } from "@waku/sdk";
 import protobuf from "protobufjs";
@@ -174,29 +166,6 @@ class CollaborationServer {
         },
       })
     );
-    // Share intents (TEC-3404 P1): the owner's device hands sharing changes to
-    // the server, the executor tab reports their state, every tab lists them
-    // when its share panel opens. The receipt sweep runs in the reconcile worker.
-    const shareIntentDeps = { authService, sessionManager, shareIntentStore };
-    this.app.post(
-      "/documents/:documentId/intents",
-      createShareIntentCreateHandler(shareIntentDeps)
-    );
-    this.app.patch(
-      "/documents/:documentId/intents/:intentId",
-      createShareIntentPatchHandler(shareIntentDeps)
-    );
-    this.app.post(
-      "/documents/:documentId/intents/list",
-      createShareIntentListHandler(shareIntentDeps)
-    );
-    // Pending grants (instant access): an open read for a recipient without a
-    // session; the push for one already on the access screen is the /grants
-    // namespace, attached next to the socket handlers.
-    this.app.get(
-      "/documents/:documentId/grants",
-      createShareIntentGrantsHandler({ shareIntentStore, mongodbStore })
-    );
     this.app.post("/flush", createFlushHandler({ authService, mongodbStore }));
     this.app.post("/list-my-documents", createListMyDocumentsHandler({ authService, mongodbStore }));
     this.app.delete(
@@ -261,7 +230,6 @@ class CollaborationServer {
       this.io.use(authMiddleware);
 
       registerEventHandlers(this.io);
-      attachShareIntentGrants(this.io as unknown as Server, shareIntentStore);
       startPerfMonitor(this.io);
 
       this.setupRoutes();

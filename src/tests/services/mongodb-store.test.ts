@@ -29,7 +29,6 @@ vi.mock("../../database/models", () => {
     },
     DocumentEditEpochModel: { deleteOne: vi.fn().mockResolvedValue(undefined) },
     DocumentWireFormatModel: { deleteOne: vi.fn().mockResolvedValue(undefined), updateOne: vi.fn() },
-    ShareIntentModel: { deleteMany: vi.fn().mockResolvedValue(undefined) },
   };
 });
 
@@ -612,8 +611,8 @@ describe("purgeDocument", () => {
     vi.clearAllMocks();
   });
 
-  it("wipes all nine collections for the documentId", async () => {
-    const { DocumentUpdateModel, DocumentCommitModel, DocumentMetaModel, SessionModel, CounterModel, DocumentMirrorModel, DocumentEditEpochModel, DocumentWireFormatModel, ShareIntentModel } =
+  it("wipes all eight collections for the documentId", async () => {
+    const { DocumentUpdateModel, DocumentCommitModel, DocumentMetaModel, SessionModel, CounterModel, DocumentMirrorModel, DocumentEditEpochModel, DocumentWireFormatModel } =
       await import("../../database/models");
 
     const store = new MongoDBStore();
@@ -627,9 +626,6 @@ describe("purgeDocument", () => {
     expect(DocumentMirrorModel.deleteMany).toHaveBeenCalledWith({ documentId: "doc-1" });
     expect(DocumentEditEpochModel.deleteOne).toHaveBeenCalledWith({ _id: "doc-1" });
     expect(DocumentWireFormatModel.deleteOne).toHaveBeenCalledWith({ _id: "doc-1" });
-    // Share intents and their own seq counter go with the document (TEC-3404 P1).
-    expect(ShareIntentModel.deleteMany).toHaveBeenCalledWith({ documentId: "doc-1" });
-    expect(CounterModel.deleteOne).toHaveBeenCalledWith({ _id: "doc-1::share-intent" });
   });
 });
 
