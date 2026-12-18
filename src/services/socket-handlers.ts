@@ -30,7 +30,7 @@ import { authService } from "./auth";
 import { mongodbStore, SessionTerminatedError, acceptedDdocId } from "./mongodb-store";
 import { sessionManager } from "./session-manager";
 import { rotationCoordinator } from "./rotation-coordinator";
-import { Hex, isAddress } from "viem";
+import { Hex, isAddress, zeroAddress } from "viem";
 import type { SocketHandlerDeps } from "./socket-handlers.deps";
 import { config } from "../config";
 import { timeAck } from "./perf-metrics";
@@ -42,11 +42,13 @@ import type { WorkspaceCaller } from "./auth";
 import {
   activeWithDid,
   collaboratorModeOn,
+  findOnChainFileId,
   getCollaboratorRoom,
   isRoomOwner,
   knownCollaboratorProxy,
   publishedBeforeMove,
   readCollaboratorAccount,
+  readCreatorOf,
   readDidOf,
   readIsMember,
 } from "../utils/collaborator";
@@ -327,6 +329,8 @@ export async function handleAuth(
     let workspace: SocketData["workspace"];
     let legacyOwnerToken = false;
     let agentAddress: string | undefined = undefined;
+    let agentCreate = false;
+    let agentMember: string | undefined = undefined;
 
     // joinOnly is strictly privilege-reducing: never create or bind a room on behalf of
     // a joiner. A workspace member's valid SHARED ownerToken would otherwise create the
@@ -379,7 +383,22 @@ export async function handleAuth(
           args.ownerAddress,
           { fresh: true }
         );
-        if (caller && caller.kind !== "agent") {
+        if (caller?.kind === "agent" && claimedAppType === "ddoc") {
+          const creating = await resolveCreatingAgent(room, args.ownerAddress);
+          if (creating) {
+            agentCreate = true;
+            agentMember = creating.member;
+            ownerDid = creating.memberDid;
+            agentAddress = args.ownerAddress.toLowerCase();
+            workspace = {
+              ...room,
+              creatorDid: creating.memberDid,
+              ownerAddress: creating.member,
+              did: caller.did,
+              address: agentAddress,
+            };
+          }
+        } else if (caller && caller.kind !== "agent") {
           const bound = { ...room, creatorDid: room.creatorDid ?? caller.did };
           const address = args.ownerAddress.toLowerCase();
           if (
@@ -414,7 +433,9 @@ export async function handleAuth(
       // surface, no edit-plane enforcement); a presented-but-invalid proof is rejected,
       // never downgraded to an unbound create.
       let boundOwnerIdentityDid: string | null = null;
-      if (args.identityToken) {
+      if (agentCreate) {
+        // The member owns the room by contract; the agent carries no identity binding.
+      } else if (args.identityToken) {
         const provenSigningDid = await authService.verifyIdentityToken(args.identityToken, documentId);
         if (!provenSigningDid) {
           return callback({
@@ -467,6 +488,20 @@ export async function handleAuth(
       // (pin-at-document-creation / an owner-authenticated reclaim path) is out of scope. The
       // doc→portal *deletion* proof lives in the DeletedFile webhook (onlyCollaborator-gated).
       // See docs/architecture/edit-permission.md.
+      // An agent may only create a room that has no other live session.
+      if (
+        agentCreate &&
+        (await sessionManager.getOtherNonTerminatedSessions(documentId, ownerDid, args.contractAddress ?? null, sessionDid))
+          .length > 0
+      ) {
+        return callback({
+          status: false,
+          statusCode: 401,
+          error: "Authentication failed",
+          errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+        });
+      }
+
       const pinned = await deps.mongodbStore.pinDocumentPortalIfAbsent({
         documentId,
         portalAddress: args.contractAddress as string,
@@ -481,7 +516,7 @@ export async function handleAuth(
               expectedOwnerDid:
                 workspace.preMove || workspace.preMoveNoPortal ? (workspace.creatorDid ?? ownerDid) : ownerDid,
               contractPinned: true,
-              ownerAddress: workspace.address,
+              ownerAddress: agentCreate ? agentMember : workspace.address,
             }
           : {}),
       });
@@ -523,6 +558,15 @@ export async function handleAuth(
         args.contractAddress ?? null,
         sessionDid
       );
+      // An agent never ends another session; one that appeared since its first check refuses it.
+      if (agentCreate && otherSessions.length > 0) {
+        return callback({
+          status: false,
+          statusCode: 401,
+          error: "Authentication failed",
+          errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+        });
+      }
       for (const oldSession of otherSessions) {
         const oldRoomName = getRoomName(oldSession.documentId, oldSession.sessionDid);
 
@@ -565,6 +609,13 @@ export async function handleAuth(
       roomInfo = args.roomInfo;
       resolvedAppType = claimedAppType;
       editPlaneEnforced = claimedAppType === "ddoc" || boundOwnerIdentityDid != null;
+      if (agentCreate) {
+        role = "editor";
+        rail = "creator-agent";
+        railKind = "creator-agent";
+        actorHandle = agentAddress;
+        editPlaneEnforced = true;
+      }
     } else if (existingSession) {
       // Join an existing session
       const userDid = await authService.verifyCollaborationToken(
@@ -1009,6 +1060,28 @@ export async function resolveEditAdmission(
   const minEpoch = await deps.mongodbStore.getMinEditEpoch(documentId);
   if (gp.epoch < minEpoch) return { ok: false };
   return { ok: true, editHandle: gp.editHandle, epoch: gp.epoch };
+}
+
+// An active writing agent of the member who made the file through an agent, for a member still in the workspace.
+async function resolveCreatingAgent(
+  room: CollaboratorRoom,
+  agentAddress: Hex
+): Promise<{ member: string; memberDid: string } | null> {
+  const fileId = await findOnChainFileId(room.portal, room.onChainName, { fresh: true });
+  if (fileId === null) return null;
+  const creator = await readCreatorOf(room.proxy, fileId, { fresh: true });
+  if (creator.agent === zeroAddress) return null;
+  if (creator.member === zeroAddress) return null;
+  const account = await readCollaboratorAccount(room.proxy, agentAddress, { fresh: true });
+  if (!account.agent?.active || !account.agent.canWrite) return null;
+  if (account.agent.member.toLowerCase() !== creator.member.toLowerCase()) return null;
+  if (!(await readIsMember(room.proxy, creator.member, { fresh: true }))) return null;
+  const memberDid = await readDidOf(room.proxy, creator.member, { fresh: true });
+  const member = creator.member.toLowerCase();
+  if (memberDid === "") return null;
+  if (room.creatorDid !== null && room.creatorDid !== memberDid) return null;
+  if (room.ownerAddress && room.ownerAddress.toLowerCase() !== member) return null;
+  return { member, memberDid };
 }
 
 // The caller is an active agent at its own address whose member created the room (the anchor's address); before the move, whose member owns the room.

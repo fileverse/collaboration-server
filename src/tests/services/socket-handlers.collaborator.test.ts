@@ -4,6 +4,9 @@ const getCollaboratorRoom = vi.fn();
 const isRoomOwner = vi.fn();
 const readCollaboratorAccount = vi.fn();
 const readIsMember = vi.fn();
+const readCreatorOf = vi.fn();
+const readDidOf = vi.fn();
+const findOnChainFileId = vi.fn();
 type Account = { did: string; member: boolean; agent: { member: string; canWrite: boolean; active: boolean } | null };
 vi.mock("../../utils/collaborator", () => ({
   activeWithDid: (account: Account, did: string) =>
@@ -13,6 +16,9 @@ vi.mock("../../utils/collaborator", () => ({
   knownCollaboratorProxy: () => null,
   readCollaboratorAccount: (...a: unknown[]) => readCollaboratorAccount(...a),
   readIsMember: (...a: unknown[]) => readIsMember(...a),
+  readCreatorOf: (...a: unknown[]) => readCreatorOf(...a),
+  readDidOf: (...a: unknown[]) => readDidOf(...a),
+  findOnChainFileId: (...a: unknown[]) => findOnChainFileId(...a),
 }));
 
 import {
@@ -292,14 +298,6 @@ describe("creating a Collaborator room", () => {
     getCollaboratorRoom.mockResolvedValue({ ...ROOM, creatorDid: null });
   });
 
-  it("refuses an agent", async () => {
-    authService.verifyWorkspaceToken.mockResolvedValue({ did: "did:key:zAgent", kind: "agent" });
-    const callback = vi.fn();
-    await handleAuth(deps, io, newSocket(), ownerArgs(), callback);
-    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 401 }));
-    expect(sessionManager.createSession).not.toHaveBeenCalled();
-  });
-
   it("binds a new document to the creating member's own DID", async () => {
     authService.verifyWorkspaceToken.mockResolvedValue({ did: "did:key:zMember", kind: "member" });
     isRoomOwner.mockResolvedValue(true);
@@ -410,6 +408,186 @@ describe("creating a Collaborator room", () => {
     mongodbStore.pinDocumentPortalIfAbsent.mockResolvedValue({ portalAddress: PORTAL, ownerDid: null });
     await handleAuth(deps, io, newSocket(), ownerArgs(), vi.fn());
     expect(sessionManager.createSession).toHaveBeenCalledWith(expect.objectContaining({ ownerDid: "did:key:zMember" }));
+  });
+});
+
+describe("the creating agent sets up a Collaborator room", () => {
+  const MEMBER_DID = "did:key:zMemberDid";
+  const agentArgs = (): AuthArgs => ({ ...ownerArgs(), ownerAddress: AGENT, identityToken: undefined });
+  const refused = async (args: AuthArgs = agentArgs()) => {
+    const callback = vi.fn();
+    const socket = newSocket();
+    await handleAuth(deps, io, socket, args, callback);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 401 }));
+    expect(mongodbStore.pinDocumentPortalIfAbsent).not.toHaveBeenCalled();
+    expect(sessionManager.createSession).not.toHaveBeenCalled();
+    expect(socket.data.role).not.toBe("owner");
+  };
+
+  beforeEach(() => {
+    sessionManager.getSession.mockResolvedValue(undefined);
+    getCollaboratorRoom.mockResolvedValue({ ...ROOM, creatorDid: null });
+    authService.verifyWorkspaceToken.mockResolvedValue({ did: "did:key:zAgent", kind: "agent" });
+    findOnChainFileId.mockResolvedValue(BigInt(7));
+    readCreatorOf.mockResolvedValue({ member: MEMBER, agent: AGENT });
+    accounts({ [AGENT.toLowerCase()]: agentAccount(MEMBER) });
+    readIsMember.mockResolvedValue(true);
+    readDidOf.mockResolvedValue(MEMBER_DID);
+    mongodbStore.pinDocumentPortalIfAbsent.mockImplementation(async (p: { portalAddress: string; ownerDid: string; ownerAddress: string }) => p);
+  });
+
+  it("pins the member as owner and seats the agent as a creator-agent editor with no identity proof", async () => {
+    const socket = newSocket();
+    const callback = vi.fn();
+    await handleAuth(deps, io, socket, agentArgs(), callback);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: true }));
+    expect(findOnChainFileId).toHaveBeenCalledWith(PORTAL, "doc-1", { fresh: true });
+    expect(readCreatorOf).toHaveBeenCalledWith(ROOM.proxy, BigInt(7), { fresh: true });
+    expect(readCollaboratorAccount).toHaveBeenCalledWith(ROOM.proxy, AGENT, { fresh: true });
+    expect(authService.verifyIdentityToken).not.toHaveBeenCalled();
+    expect(mongodbStore.pinDocumentPortalIfAbsent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ownerDid: MEMBER_DID,
+        expectedOwnerDid: MEMBER_DID,
+        ownerAddress: MEMBER.toLowerCase(),
+        ownerIdentityDid: null,
+        contractPinned: true,
+      })
+    );
+    expect(sessionManager.createSession).toHaveBeenCalledWith(expect.objectContaining({ ownerDid: MEMBER_DID }));
+    expect(sessionManager.createSession.mock.calls[0][0].ownerIdentityDid).toBeUndefined();
+    expect(socket.data.role).toBe("editor");
+    expect(socket.data.rail).toBe("creator-agent");
+    expect(socket.data.railKind).toBe("creator-agent");
+    expect(socket.data.actorHandle).toBe(AGENT.toLowerCase());
+    expect(sessionManager.getOtherNonTerminatedSessions).toHaveBeenCalledWith("doc-1", MEMBER_DID, PORTAL, "session-1");
+    expect(socket.data.agentAddress).toBe(AGENT.toLowerCase());
+    expect(socket.data.editPlaneEnforced).toBe(true);
+    expect(socket.data.workspace).toMatchObject({
+      creatorDid: MEMBER_DID,
+      ownerAddress: MEMBER.toLowerCase(),
+      did: "did:key:zAgent",
+      address: AGENT.toLowerCase(),
+    });
+  });
+
+  it("ignores an identity proof the agent presents", async () => {
+    await handleAuth(deps, io, newSocket(), { ...agentArgs(), identityToken: "identity" }, vi.fn());
+    expect(authService.verifyIdentityToken).not.toHaveBeenCalled();
+    expect(mongodbStore.pinDocumentPortalIfAbsent).toHaveBeenCalledWith(expect.objectContaining({ ownerIdentityDid: null }));
+  });
+
+  it("refuses when another live session exists, terminating nothing", async () => {
+    sessionManager.getOtherNonTerminatedSessions.mockResolvedValue([{ documentId: "doc-1", sessionDid: "member-session" }]);
+    await refused();
+    expect(sessionManager.terminateSession).not.toHaveBeenCalled();
+  });
+
+  it("refuses a live session that appears after its first check, terminating nothing", async () => {
+    sessionManager.getOtherNonTerminatedSessions
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ documentId: "doc-1", sessionDid: "member-session" }]);
+    const callback = vi.fn();
+    const socket = newSocket();
+    await handleAuth(deps, io, socket, agentArgs(), callback);
+    expect(sessionManager.getOtherNonTerminatedSessions).toHaveBeenCalledTimes(2);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 401 }));
+    expect(sessionManager.terminateSession).not.toHaveBeenCalled();
+    expect(sessionManager.createSession).not.toHaveBeenCalled();
+    expect(socket.data.authenticated).toBe(false);
+  });
+
+  it("refuses an agent creating a dsheet room", async () => {
+    await refused({ ...agentArgs(), appType: "dsheet" });
+  });
+
+  it("refuses when the file is not on chain yet", async () => {
+    findOnChainFileId.mockResolvedValue(null);
+    await refused();
+  });
+
+  it("refuses when the member made the file (no agent recorded)", async () => {
+    readCreatorOf.mockResolvedValue({ member: MEMBER, agent: ZERO });
+    await refused();
+  });
+
+  it("lets another active agent of the same member create the room (a reconnect)", async () => {
+    readCreatorOf.mockResolvedValue({ member: MEMBER, agent: "0x0000000000000000000000000000000000000a99" });
+    const socket = newSocket();
+    await handleAuth(deps, io, socket, agentArgs(), vi.fn());
+    expect(socket.data.rail).toBe("creator-agent");
+    expect(socket.data.role).toBe("editor");
+    expect(mongodbStore.pinDocumentPortalIfAbsent).toHaveBeenCalledWith(
+      expect.objectContaining({ ownerDid: MEMBER_DID, ownerAddress: MEMBER.toLowerCase() })
+    );
+  });
+
+  it("refuses an agent of a different member", async () => {
+    accounts({ [AGENT.toLowerCase()]: agentAccount(OTHER_MEMBER) });
+    await refused();
+  });
+
+  it("refuses an inactive agent", async () => {
+    accounts({ [AGENT.toLowerCase()]: agentAccount(MEMBER, false) });
+    await refused();
+  });
+
+  it("refuses an agent without write access", async () => {
+    const account = agentAccount(MEMBER);
+    accounts({ [AGENT.toLowerCase()]: { ...account, agent: { ...account.agent!, canWrite: false } } });
+    await refused();
+  });
+
+  it("refuses when the member has left the workspace", async () => {
+    readIsMember.mockResolvedValue(false);
+    await refused();
+  });
+
+  it("refuses when the room's pinned creator DID differs", async () => {
+    getCollaboratorRoom.mockResolvedValue({ ...ROOM, creatorDid: "did:key:zSomeoneElse" });
+    await refused();
+  });
+
+  it("refuses when the room's pinned owner address differs", async () => {
+    getCollaboratorRoom.mockResolvedValue({ ...ROOM, creatorDid: MEMBER_DID, ownerAddress: OTHER_MEMBER });
+    await refused();
+  });
+
+  it("refuses the loser of a first-create race", async () => {
+    mongodbStore.pinDocumentPortalIfAbsent.mockResolvedValue({ portalAddress: PORTAL, ownerDid: "did:key:zWinner" });
+    const callback = vi.fn();
+    await handleAuth(deps, io, newSocket(), agentArgs(), callback);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
+    expect(sessionManager.createSession).not.toHaveBeenCalled();
+  });
+
+  it("still requires the identity proof from a member and seats them as owner", async () => {
+    authService.verifyWorkspaceToken.mockResolvedValue({ did: MEMBER_DID, kind: "member" });
+    isRoomOwner.mockResolvedValue(true);
+    const noProof = vi.fn();
+    await handleAuth(deps, io, newSocket(), { ...ownerArgs(), identityToken: undefined }, noProof);
+    expect(noProof).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 401 }));
+    const socket = newSocket();
+    await handleAuth(deps, io, socket, ownerArgs(), vi.fn());
+    expect(socket.data.role).toBe("owner");
+    expect(readCreatorOf).not.toHaveBeenCalled();
+  });
+
+  it("seats the member as owner on the agent-made room with no identity token", async () => {
+    sessionManager.getSession.mockResolvedValue({
+      sessionDid: "session-1",
+      ownerDid: MEMBER_DID,
+      portalAddress: PORTAL,
+      appType: "ddoc",
+      roomInfo: "info",
+    });
+    getCollaboratorRoom.mockResolvedValue({ ...ROOM, creatorDid: MEMBER_DID, ownerAddress: MEMBER.toLowerCase() });
+    authService.verifyWorkspaceToken.mockResolvedValue({ did: MEMBER_DID, kind: "member" });
+    isRoomOwner.mockResolvedValue(true);
+    const socket = newSocket();
+    await handleAuth(deps, io, socket, { ...ownerArgs(), identityToken: undefined }, vi.fn());
+    expect(socket.data.role).toBe("owner");
+    expect(authService.verifyIdentityToken).not.toHaveBeenCalled();
   });
 });
 
