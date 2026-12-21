@@ -19,6 +19,7 @@ import {
   createWorkspaceEditTierHandler,
   createEvictEditActorsHandler,
   createEvictWorkspaceMemberHandler,
+  createMoveRecordHandler,
   createListMyDocumentsHandler,
   createDeleteDocumentHandler,
   createMirrorReadHandler,
@@ -30,6 +31,7 @@ import { rotationCoordinator } from "./services/rotation-coordinator";
 import { createFlushHandler } from "./services/flush-route";
 import { createDeletedFileWebhookHandler } from "./services/deleted-file-webhook";
 import { markDraining } from "./services/lifecycle";
+import { startIdleMemberCheck } from "./services/idle-member-check";
 import { createLightNode } from "@waku/sdk";
 import protobuf from "protobufjs";
 import { generateKeyPairFromSeed } from "@libp2p/crypto/keys";
@@ -60,6 +62,7 @@ class CollaborationServer {
   private io: AppServer | null = null;
   private waku: any;
   private orphanGcInterval: ReturnType<typeof setInterval> | null = null;
+  private stopIdleMemberCheck: (() => void) | null = null;
 
   constructor() {
     this.app = express();
@@ -121,6 +124,10 @@ class CollaborationServer {
     this.app.post(
       "/workspaces/:portalAddress/evict-member",
       createEvictWorkspaceMemberHandler({ authService, sessionManager }, this.io)
+    );
+    this.app.post(
+      "/workspaces/:portalAddress/move-record",
+      createMoveRecordHandler({ authService, mongodbStore })
     );
     this.app.post(
       "/documents/:documentId/rotate-session",
@@ -231,6 +238,7 @@ class CollaborationServer {
 
       registerEventHandlers(this.io);
       startPerfMonitor(this.io);
+      this.stopIdleMemberCheck = startIdleMemberCheck(this.io);
 
       this.setupRoutes();
 
@@ -264,6 +272,7 @@ class CollaborationServer {
     if (this.orphanGcInterval) {
       clearInterval(this.orphanGcInterval);
     }
+    this.stopIdleMemberCheck?.();
 
     if (this.io) {
       this.io.close(() => {

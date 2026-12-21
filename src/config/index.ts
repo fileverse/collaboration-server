@@ -51,6 +51,9 @@ export const config: ServerConfig = {
   gate: {
     did: process.env.GATE_DID,
   },
+  collaborator: {
+    factoryAddress: process.env.COLLABORATOR_FACTORY_ADDRESS,
+  },
   webhook: {
     apiKey: process.env.COLLAB_WEBHOOK_API_KEY,
   },

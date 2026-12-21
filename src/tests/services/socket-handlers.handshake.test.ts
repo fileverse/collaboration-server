@@ -12,7 +12,7 @@ function connectFakeSocket() {
   } as unknown as AppServer;
   registerEventHandlers(io);
 
-  const socket = { id: "socket-1", data: {}, emit: vi.fn(), on: vi.fn() };
+  const socket = { id: "socket-1", data: {}, emit: vi.fn(), on: vi.fn(), use: vi.fn() };
   onConnection!(socket as unknown as AppSocket);
   return socket;
 }

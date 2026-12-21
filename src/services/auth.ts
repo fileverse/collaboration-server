@@ -1,14 +1,29 @@
 import * as ucans from "@ucans/ucans";
 import { getIdentitySigningDid, getOwnerDid, refreshOwnerDid } from "../utils/contract";
-import { Hex } from "viem";
+import {
+  collaboratorModeOn,
+  getCollaboratorProxy,
+  getCollaboratorRoom,
+  isRoomOwner,
+  markNoProxyAuthenticated,
+  readCollaboratorAccount,
+  readPortalOwner,
+} from "../utils/collaborator";
+import type { CollaboratorRoom } from "../types/index";
+import { Hex, isAddress } from "viem";
 import NodeCache from "node-cache";
 import { config } from "../config";
 import { logger } from "./logger";
 
+export interface WorkspaceCaller {
+  did: string;
+  kind: "member" | "agent" | "portalOwner";
+}
+
 export class AuthService {
   private serverDid: string;
   private gateDid?: string;
-  private collaborationTokenCache = new NodeCache({ stdTTL: 3600 });
+  private collaborationTokenCache = new NodeCache({ stdTTL: 60 });
   // Rate-limits the mismatch-triggered fresh chain read so garbage tokens
   // can't hammer the RPC.
   private ownerDidRecheckMemo = new NodeCache({ stdTTL: 10 });
@@ -24,8 +39,17 @@ export class AuthService {
 
   async verifyOwnerToken(token: string, contractAddress: Hex, collaboratorAddress: Hex) {
     try {
+      // A Collaborator Portal never takes the shared-DID path below, and reads fresh.
+      const proxy = await getCollaboratorProxy(contractAddress);
+      if (proxy) {
+        const caller = await this.verifyWorkspaceToken(token, contractAddress, proxy, collaboratorAddress, {
+          fresh: true,
+        });
+        return caller?.did ?? null;
+      }
       const cachedDid = await getOwnerDid(contractAddress, collaboratorAddress);
       if (this.isDid(cachedDid) && (await this.ucanVerifiesAgainstOwner(token, contractAddress, cachedDid))) {
+        markNoProxyAuthenticated(contractAddress);
         return cachedDid;
       }
       // The cached DID may predate a workspace rotation (member removal
@@ -36,7 +60,9 @@ export class AuthService {
       this.ownerDidRecheckMemo.set(memoKey, true);
       const freshDid = await refreshOwnerDid(contractAddress, collaboratorAddress);
       if (!this.isDid(freshDid) || freshDid === cachedDid) return null;
-      return (await this.ucanVerifiesAgainstOwner(token, contractAddress, freshDid)) ? freshDid : null;
+      if (!(await this.ucanVerifiesAgainstOwner(token, contractAddress, freshDid))) return null;
+      markNoProxyAuthenticated(contractAddress);
+      return freshDid;
     } catch (error) {
       logger.error({ err: error }, "UCAN verification error");
       return null;
@@ -49,6 +75,65 @@ export class AuthService {
     // the verification) — an unregistered or mis-decoded collaborator must
     // 401 cleanly.
     return typeof value === "string" && value.startsWith("did:");
+  }
+
+  /** A live member or active agent whose address records the signing DID, or the Portal owner. Never the shared DID. */
+  async verifyWorkspaceToken(
+    token: string,
+    portal: Hex,
+    proxy: Hex,
+    address: string,
+    opts: { fresh?: boolean } = {}
+  ): Promise<WorkspaceCaller | null> {
+    if (address.toLowerCase() === proxy.toLowerCase()) return null;
+    const did = this.claimedIssuer(token);
+    if (!this.isDid(did)) return null;
+    if (!(await this.ucanVerifiesAgainstOwner(token, portal, did))) return null;
+    const account = await readCollaboratorAccount(proxy, address, opts);
+    if (account.did === did) {
+      if (account.member) return { did, kind: "member" };
+      if (account.agent?.active) return { did, kind: "agent" };
+    }
+    // Only the Portal's own owner address counts, read fresh; its key is read only on a match. A failed read throws.
+    const owner = await readPortalOwner(portal, { fresh: true, address });
+    if (!owner || owner.address.toLowerCase() !== address.toLowerCase() || owner.did !== did) return null;
+    return { did, kind: "portalOwner" };
+  }
+
+  /** A Collaborator room's owner, read fresh: never an agent, never the shared DID. */
+  async verifyRoomOwnerToken(room: CollaboratorRoom, ownerToken?: string, ownerAddress?: string): Promise<boolean> {
+    if (!ownerToken || !ownerAddress || !isAddress(ownerAddress)) return false;
+    try {
+      const caller = await this.verifyWorkspaceToken(ownerToken, room.portal, room.proxy, ownerAddress, { fresh: true });
+      if (caller === null || caller.kind === "agent") return false;
+      return await isRoomOwner(
+        room,
+        { did: caller.did, address: ownerAddress },
+        { fresh: true, portalOwner: caller.kind === "portalOwner" }
+      );
+    } catch (error) {
+      logger.warn({ err: error, portal: room.portal, onChainName: room.onChainName }, "Collaborator owner check failed");
+      return false;
+    }
+  }
+
+  /** Signature, time bounds and audience only, with no chain read. */
+  async isLocallyValid(token: unknown): Promise<boolean> {
+    if (typeof token !== "string" || !token) return false;
+    try {
+      return (await ucans.validate(token)).payload.aud === this.serverDid;
+    } catch {
+      return false;
+    }
+  }
+
+  // The token's own issuer. A delegated token names someone else as root, so it fails the verify.
+  private claimedIssuer(token: string): string | null {
+    try {
+      return ucans.parse(token).payload.iss;
+    } catch {
+      return null;
+    }
   }
 
   private async ucanVerifiesAgainstOwner(token: string, contractAddress: Hex, rootIssuer: string): Promise<boolean> {
@@ -181,7 +266,28 @@ export class AuthService {
     ownerToken?: string;
     ownerAddress?: Hex;
     portalAddress?: Hex;
+    roomPortal?: string | null;
   }): Promise<boolean> {
+    if (params.roomPortal) {
+      // A request with no locally valid token causes no chain read.
+      if (
+        collaboratorModeOn() &&
+        !(await this.isLocallyValid(params.ownerToken)) &&
+        !(await this.isLocallyValid(params.identityToken))
+      ) {
+        return false;
+      }
+      let room: CollaboratorRoom | null;
+      try {
+        room = await getCollaboratorRoom(params.ddocId, params.roomPortal, null, { fresh: true });
+      } catch (error) {
+        logger.warn({ err: error, documentId: params.ddocId }, "Collaborator room lookup failed");
+        return false;
+      }
+      // In a Collaborator room the identity binding is not an owner credential.
+      if (room) return this.verifyRoomOwnerToken(room, params.ownerToken, params.ownerAddress);
+    }
+
     // Path 1 — bound identity (creator). The `=== boundOwnerIdentityDid` compare is MANDATORY.
     if (params.identityToken && params.boundOwnerIdentityDid) {
       const signingDid = await this.verifyIdentityToken(params.identityToken, params.ddocId);
