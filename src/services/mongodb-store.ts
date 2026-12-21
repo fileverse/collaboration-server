@@ -1,6 +1,5 @@
 import { DocumentUpdate, DocumentCommit, AppType } from "../types/index";
-import { DocumentUpdateModel, DocumentCommitModel, CounterModel, SessionModel, DocumentMetaModel, DocumentMirrorModel, DocumentEditEpochModel, DocumentWireFormatModel, ShareIntentModel, WorkspaceMoveRecordModel } from "../database/models";
-import { shareIntentCounterId } from "./share-intent-store";
+import { DocumentUpdateModel, DocumentCommitModel, CounterModel, SessionModel, DocumentMetaModel, DocumentMirrorModel, DocumentEditEpochModel, DocumentWireFormatModel, WorkspaceMoveRecordModel } from "../database/models";
 import { logger, perfLogger } from "./logger";
 import type { WireFormat } from "./wire-format";
 
@@ -809,8 +808,6 @@ export class MongoDBStore {
       DocumentMirrorModel.deleteMany({ documentId }),
       DocumentEditEpochModel.deleteOne({ _id: documentId }),
       DocumentWireFormatModel.deleteOne({ _id: documentId }),
-      ShareIntentModel.deleteMany({ documentId }),
-      CounterModel.deleteOne({ _id: shareIntentCounterId(documentId) }),
     ]);
   }
 
