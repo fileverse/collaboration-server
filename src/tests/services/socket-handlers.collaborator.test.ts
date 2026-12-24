@@ -29,6 +29,7 @@ import {
   handleSetDocumentMeta,
   isStillAdmitted,
 } from "../../services/socket-handlers";
+import { ErrorCode } from "../../types";
 import type { AppServer, AppSocket, AuthArgs, SocketData } from "../../types";
 import type { SocketHandlerDeps } from "../../services/socket-handlers.deps";
 
@@ -595,37 +596,78 @@ describe("isStillAdmitted in a Collaborator room", () => {
   const workspace = { ...ROOM, did: "did:key:zCreator", address: MEMBER.toLowerCase() };
   const open = (data: Partial<SocketData>) =>
     newSocket({ authenticated: true, documentId: "doc-1", sessionDid: "session-1", editPlaneEnforced: true, workspace, ...data });
+  const settled = (socket: AppSocket) => vi.waitFor(() => expect(socket.data.chainRecheckInFlight).toBe(false));
 
-  it("drops an owner's powers once the contract no longer names them", async () => {
-    isRoomOwner.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  it("keeps an owner admitted while the chain check runs, then drops them once the contract no longer names them", async () => {
+    isRoomOwner.mockResolvedValue(false);
     const owner = open({ role: "owner" });
     await expect(isStillAdmitted(owner, deps)).resolves.toBe(true);
+    await vi.waitFor(() => expect(owner.disconnect).toHaveBeenCalledWith(true));
+    expect(owner.data.chainRevoked).toBe(true);
     await expect(isStillAdmitted(owner, deps)).resolves.toBe(false);
+    expect(isRoomOwner).toHaveBeenCalledTimes(1);
     expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
   });
 
-  it("fails closed for an owner when the read fails", async () => {
+  it("keeps an owner admitted when the chain read fails", async () => {
     isRoomOwner.mockRejectedValue(new Error("rpc down"));
-    await expect(isStillAdmitted(open({ role: "owner" }), deps)).resolves.toBe(false);
+    const owner = open({ role: "owner" });
+    await expect(isStillAdmitted(owner, deps)).resolves.toBe(true);
+    await settled(owner);
+    expect(owner.disconnect).not.toHaveBeenCalled();
+    expect(owner.data.chainRevoked).toBeUndefined();
+    await expect(isStillAdmitted(owner, deps)).resolves.toBe(true);
   });
 
-  it("drops a suspended DID from the workspace rail, and fails closed on a failed read", async () => {
+  it("reads the chain at most once per interval for a socket", async () => {
+    isRoomOwner.mockResolvedValue(true);
+    const owner = open({ role: "owner" });
+    await isStillAdmitted(owner, deps);
+    await settled(owner);
+    await isStillAdmitted(owner, deps);
+    await settled(owner);
+    expect(isRoomOwner).toHaveBeenCalledTimes(1);
+    owner.data.lastChainRecheckAt = Date.now() - 10_000;
+    await isStillAdmitted(owner, deps);
+    await settled(owner);
+    expect(isRoomOwner).toHaveBeenCalledTimes(2);
+    expect(owner.disconnect).not.toHaveBeenCalled();
+  });
+
+  it("drops a suspended DID from the workspace rail in the background, and keeps it on a failed read", async () => {
     sessionManager.getWorkspaceEditEnabled.mockResolvedValue(true);
     const editor = open({ role: "editor", rail: "workspace", railKind: "workspace" });
     readCollaboratorAccount.mockResolvedValueOnce({ did: "did:key:zCreator", member: true, agent: null });
     await expect(isStillAdmitted(editor, deps)).resolves.toBe(true);
+    await settled(editor);
+    expect(editor.disconnect).not.toHaveBeenCalled();
+
+    editor.data.lastChainRecheckAt = 0;
+    readCollaboratorAccount.mockRejectedValueOnce(new Error("rpc down"));
+    await expect(isStillAdmitted(editor, deps)).resolves.toBe(true);
+    await settled(editor);
+    expect(editor.disconnect).not.toHaveBeenCalled();
+
+    editor.data.lastChainRecheckAt = 0;
     readCollaboratorAccount.mockResolvedValueOnce({
       did: "did:key:zCreator",
       member: false,
       agent: { member: ZERO, canWrite: false, active: false },
     });
-    await expect(isStillAdmitted(editor, deps)).resolves.toBe(false);
-    readCollaboratorAccount.mockRejectedValueOnce(new Error("rpc down"));
+    await expect(isStillAdmitted(editor, deps)).resolves.toBe(true);
+    await vi.waitFor(() => expect(editor.disconnect).toHaveBeenCalledWith(true));
     await expect(isStillAdmitted(editor, deps)).resolves.toBe(false);
     expect(readCollaboratorAccount).toHaveBeenCalledWith(ROOM.proxy, MEMBER.toLowerCase());
   });
 
-  it("drops the creator's agent once it goes inactive, and fails closed on a failed read", async () => {
+  it("refuses the workspace rail at once, with no chain read, when the team edit tier is off", async () => {
+    sessionManager.getWorkspaceEditEnabled.mockResolvedValue(false);
+    const editor = open({ role: "editor", rail: "workspace", railKind: "workspace" });
+    await expect(isStillAdmitted(editor, deps)).resolves.toBe(false);
+    expect(readCollaboratorAccount).not.toHaveBeenCalled();
+  });
+
+  it("drops the creator's agent in the background once it goes inactive, and keeps it on a failed read", async () => {
     const agent = open({
       role: "editor",
       rail: "creator-agent",
@@ -635,9 +677,19 @@ describe("isStillAdmitted in a Collaborator room", () => {
     readIsMember.mockResolvedValue(true);
     accounts(creatorsAgent);
     await expect(isStillAdmitted(agent, deps)).resolves.toBe(true);
-    accounts({ [AGENT.toLowerCase()]: agentAccount(MEMBER, false) });
-    await expect(isStillAdmitted(agent, deps)).resolves.toBe(false);
+    await settled(agent);
+    expect(agent.disconnect).not.toHaveBeenCalled();
+
+    agent.data.lastChainRecheckAt = 0;
     readCollaboratorAccount.mockRejectedValue(new Error("rpc down"));
+    await expect(isStillAdmitted(agent, deps)).resolves.toBe(true);
+    await settled(agent);
+    expect(agent.disconnect).not.toHaveBeenCalled();
+
+    agent.data.lastChainRecheckAt = 0;
+    accounts({ [AGENT.toLowerCase()]: agentAccount(MEMBER, false) });
+    await expect(isStillAdmitted(agent, deps)).resolves.toBe(true);
+    await vi.waitFor(() => expect(agent.disconnect).toHaveBeenCalledWith(true));
     await expect(isStillAdmitted(agent, deps)).resolves.toBe(false);
     expect(sessionManager.getCollabJoinEnabled).not.toHaveBeenCalled();
   });
@@ -676,16 +728,37 @@ describe("handler rechecks on a Collaborator room's owner socket", () => {
       workspace,
     });
 
-  it("disconnects an owner on update once the contract no longer names them", async () => {
+  const updateArgs = { documentId: "doc-1", data: "AAAA", collaborationToken: "collab" } as never;
+
+  it("lets an owner's update through while the chain check runs, then disconnects and refuses the next one", async () => {
     sessionManager.getRuntimeSession.mockResolvedValue({ sessionDid: "session-1" });
     authService.verifyCollaborationToken.mockResolvedValue(true);
+    mongodbStore.createUpdate.mockImplementation(async (update: object) => ({ ...update, seq: 1 }));
     isRoomOwner.mockResolvedValue(false);
     const socket = ownerSocket();
-    const callback = vi.fn();
-    await handleDocumentUpdate(deps, io, socket, { documentId: "doc-1", data: "AAAA", collaborationToken: "collab" } as never, callback);
+    const first = vi.fn();
+    await handleDocumentUpdate(deps, io, socket, updateArgs, first);
+    expect(first).toHaveBeenCalledWith(expect.objectContaining({ status: true }));
+    await vi.waitFor(() => expect(socket.disconnect).toHaveBeenCalledWith(true));
     expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
-    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
-    expect(socket.disconnect).toHaveBeenCalledWith(true);
+    const second = vi.fn();
+    await handleDocumentUpdate(deps, io, socket, updateArgs, second);
+    expect(second).toHaveBeenCalledWith(
+      expect.objectContaining({ status: false, statusCode: 403, errorCode: ErrorCode.EDIT_REVOKED })
+    );
+  });
+
+  it("keeps an owner's updates going when the chain read fails", async () => {
+    sessionManager.getRuntimeSession.mockResolvedValue({ sessionDid: "session-1" });
+    authService.verifyCollaborationToken.mockResolvedValue(true);
+    mongodbStore.createUpdate.mockImplementation(async (update: object) => ({ ...update, seq: 1 }));
+    isRoomOwner.mockRejectedValue(new Error("rpc down"));
+    const socket = ownerSocket();
+    const callback = vi.fn();
+    await handleDocumentUpdate(deps, io, socket, updateArgs, callback);
+    await vi.waitFor(() => expect(socket.data.chainRecheckInFlight).toBe(false));
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: true }));
+    expect(socket.disconnect).not.toHaveBeenCalled();
   });
 
   const commitArgs = {
@@ -697,14 +770,22 @@ describe("handler rechecks on a Collaborator room's owner socket", () => {
     contractAddress: PORTAL,
   };
 
-  it("refuses a commit once the contract no longer names the owner", async () => {
+  it("commits while the chain check runs, then refuses once it revoked the owner", async () => {
     isRoomOwner.mockResolvedValue(false);
+    sessionManager.getRuntimeSession.mockResolvedValue({ sessionDid: "session-1" });
+    authService.verifyOwnerToken.mockResolvedValue("did:key:zCreator");
+    mongodbStore.createCommit.mockResolvedValue({ cid: "cid-1", createdAt: 1, documentId: "doc-1", updates: ["u1"] });
     const socket = ownerSocket();
-    const callback = vi.fn();
-    await handleDocumentCommit(deps, socket, commitArgs as never, callback);
+    const first = vi.fn();
+    await handleDocumentCommit(deps, socket, commitArgs as never, first);
+    expect(first).toHaveBeenCalledWith(expect.objectContaining({ status: true }));
+    await vi.waitFor(() => expect(socket.disconnect).toHaveBeenCalledWith(true));
     expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
-    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
-    expect(socket.disconnect).toHaveBeenCalledWith(true);
+    authService.verifyOwnerToken.mockClear();
+    mongodbStore.createCommit.mockClear();
+    const second = vi.fn();
+    await handleDocumentCommit(deps, socket, commitArgs as never, second);
+    expect(second).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
     expect(authService.verifyOwnerToken).not.toHaveBeenCalled();
     expect(mongodbStore.createCommit).not.toHaveBeenCalled();
   });
@@ -721,31 +802,35 @@ describe("handler rechecks on a Collaborator room's owner socket", () => {
     expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: true }));
   });
 
-  it("refuses set-meta once the contract no longer names the owner, and writes it while it does", async () => {
-    isRoomOwner.mockResolvedValueOnce(false);
-    const socket = ownerSocket();
-    const callback = vi.fn();
-    await handleSetDocumentMeta(deps, socket, { documentId: "doc-1", editLock: "lock", title: "t" } as never, callback);
-    expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
-    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
-    expect(socket.disconnect).toHaveBeenCalledWith(true);
-    expect(mongodbStore.upsertDocumentMeta).not.toHaveBeenCalled();
-
-    isRoomOwner.mockResolvedValueOnce(true);
+  it("writes set-meta while the chain check runs, then refuses once it revoked the owner", async () => {
+    isRoomOwner.mockResolvedValue(false);
     sessionManager.getRuntimeSession.mockResolvedValue({ sessionDid: "session-1", ownerDid: "did:key:zCreator" });
-    const ok = vi.fn();
-    await handleSetDocumentMeta(deps, ownerSocket(), { documentId: "doc-1", editLock: "lock", title: "t" } as never, ok);
+    const socket = ownerSocket();
+    const first = vi.fn();
+    await handleSetDocumentMeta(deps, socket, { documentId: "doc-1", editLock: "lock", title: "t" } as never, first);
     expect(mongodbStore.upsertDocumentMeta).toHaveBeenCalled();
-    expect(ok).toHaveBeenCalledWith(expect.objectContaining({ status: true }));
+    expect(first).toHaveBeenCalledWith(expect.objectContaining({ status: true }));
+    await vi.waitFor(() => expect(socket.disconnect).toHaveBeenCalledWith(true));
+    expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
+    mongodbStore.upsertDocumentMeta.mockClear();
+    const second = vi.fn();
+    await handleSetDocumentMeta(deps, socket, { documentId: "doc-1", editLock: "lock", title: "t" } as never, second);
+    expect(second).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
+    expect(mongodbStore.upsertDocumentMeta).not.toHaveBeenCalled();
   });
 
-  it("rechecks an owner on the mirror and disconnects when the contract disagrees", async () => {
+  it("refuses the mirror once the chain check revoked the owner", async () => {
     isRoomOwner.mockResolvedValue(false);
     const socket = ownerSocket();
-    const callback = vi.fn();
-    await handleMirrorSnapshot(deps, socket, { documentId: "doc-1", data: "AAAA", fileKeyEpoch: 0 } as never, callback);
+    const first = vi.fn();
+    await handleMirrorSnapshot(deps, socket, { documentId: "doc-1", data: "AAAA", fileKeyEpoch: 0 } as never, first);
+    expect(first).not.toHaveBeenCalledWith(expect.objectContaining({ errorCode: ErrorCode.EDIT_REVOKED }));
+    await vi.waitFor(() => expect(socket.disconnect).toHaveBeenCalledWith(true));
     expect(isRoomOwner).toHaveBeenCalledWith(workspace, { did: "did:key:zCreator", address: MEMBER.toLowerCase() });
-    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ status: false, statusCode: 403 }));
-    expect(socket.disconnect).toHaveBeenCalledWith(true);
+    const second = vi.fn();
+    await handleMirrorSnapshot(deps, socket, { documentId: "doc-1", data: "AAAA", fileKeyEpoch: 0 } as never, second);
+    expect(second).toHaveBeenCalledWith(
+      expect.objectContaining({ status: false, statusCode: 403, errorCode: ErrorCode.EDIT_REVOKED })
+    );
   });
 });

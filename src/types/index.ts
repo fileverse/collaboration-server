@@ -394,6 +394,11 @@ export interface SocketData {
   actorIdentityDid?: string;
   editEpoch?: number;
   lastAdmitRecheckAt?: number;
+  /** When the background chain check last started; at most one runs at a time. */
+  lastChainRecheckAt?: number;
+  chainRecheckInFlight?: boolean;
+  /** Set once a chain read confirmed this caller lost access; every later op is refused. */
+  chainRevoked?: boolean;
   /** Last inbound event other than awareness, for the idle member check. */
   lastOpAt?: number;
   /** Rail admission + per-op revocation rechecks apply (ddoc always; dsheet iff the

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createRotateSessionHandler } from "../../services/rotate-route";
 import { getRoomName } from "../../services/socket-handlers";
+import { AuthUnavailableError } from "../../services/auth";
 
 function res() {
   const r: any = {};
@@ -73,6 +74,23 @@ describe("POST /documents/:id/rotate-session", () => {
 
     expect(r.status).toHaveBeenCalledWith(403);
     expect(deps.sessionManager.createSession).not.toHaveBeenCalled();
+  });
+
+  it("503s, never 403, and does not rotate when the owner check's read fails", async () => {
+    deps.sessionManager.getSession.mockResolvedValue({
+      sessionDid: oldSessionDid, ownerDid: "od", ownerIdentityDid: "oid",
+    });
+    deps.authService.verifyOwnerOp.mockRejectedValue(new AuthUnavailableError("rpc down"));
+    const r = res();
+
+    await createRotateSessionHandler(deps, io)(
+      { params: { documentId }, body: body() } as any, r
+    );
+
+    expect(r.status).toHaveBeenCalledWith(503);
+    expect(deps.sessionManager.createSession).not.toHaveBeenCalled();
+    expect(deps.rotationCoordinator.begin).not.toHaveBeenCalled();
+    expect(deps.terminateOldSession).not.toHaveBeenCalled();
   });
 
   it("409s when a rotation is already active for the doc — no broadcast or createSession", async () => {

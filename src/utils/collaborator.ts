@@ -16,6 +16,7 @@ const answers = new NodeCache({ stdTTL: ACTIVE_TTL_SECONDS });
 const proxies = new Map<string, Hex>();
 // A move record is never removed, so a found one is kept; its members can grow, so it is read again after a minute.
 const moveRecords = new Map<string, { record: MoveRecord; at: number }>();
+const inflight = new Map<string, Promise<unknown>>();
 
 type ReadOptions = { fresh?: boolean };
 /** portalOwner: this caller was proven the Portal owner earlier in the same request. */
@@ -35,6 +36,16 @@ export interface CollaboratorAccount {
   member: boolean;
   agent: CollaboratorAgent | null;
 }
+
+// Simultaneous identical reads share one request; a fresh read only joins another fresh one.
+const shared = <T>(key: string, fresh: boolean | undefined, read: () => Promise<T>): Promise<T> => {
+  const slot = fresh ? `fresh:${key}` : key;
+  const pending = inflight.get(slot);
+  if (pending) return pending as Promise<T>;
+  const request = read().finally(() => inflight.delete(slot));
+  inflight.set(slot, request);
+  return request;
+};
 
 let loggedBadFactory = false;
 
@@ -65,12 +76,14 @@ export const getCollaboratorProxy = async (portal: string, opts: ReadOptions = {
   if (!opts.fresh && answers.get(`noProxy:${key}`)) return null;
   let proxy: Hex;
   try {
-    proxy = await collaboratorClient.readContract({
-      address: factory,
-      abi: COLLABORATOR_FACTORY_ABI,
-      functionName: "proxyOf",
-      args: [key],
-    });
+    proxy = await shared(`proxyOf:${key}`, opts.fresh, () =>
+      collaboratorClient.readContract({
+        address: factory,
+        abi: COLLABORATOR_FACTORY_ABI,
+        functionName: "proxyOf",
+        args: [key],
+      })
+    );
   } catch (err) {
     // A Portal seen without a proxy in the last day keeps today's path while the chain is unreachable.
     if (answers.get(`noProxySeen:${key}`)) return null;
@@ -103,12 +116,14 @@ export const readIsMember = async (proxy: Hex, member: Hex, opts: ReadOptions = 
   const key = `member:${proxy}:${member.toLowerCase()}`;
   const cached = opts.fresh ? undefined : answers.get<boolean>(key);
   if (cached !== undefined) return cached;
-  const live = await collaboratorClient.readContract({
-    address: proxy,
-    abi: COLLABORATOR_ABI,
-    functionName: "isMember",
-    args: [member],
-  });
+  const live = await shared(key, opts.fresh, () =>
+    collaboratorClient.readContract({
+      address: proxy,
+      abi: COLLABORATOR_ABI,
+      functionName: "isMember",
+      args: [member],
+    })
+  );
   answers.set(key, live, live ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
   return live;
 };
@@ -118,12 +133,14 @@ export const readDidOf = async (proxy: Hex, address: Hex, opts: ReadOptions = {}
   const key = `didOf:${proxy}:${address.toLowerCase()}`;
   const cached = opts.fresh ? undefined : answers.get<string>(key);
   if (cached !== undefined) return cached;
-  const did = await collaboratorClient.readContract({
-    address: proxy,
-    abi: COLLABORATOR_ABI,
-    functionName: "didOf",
-    args: [address],
-  });
+  const did = await shared(key, opts.fresh, () =>
+    collaboratorClient.readContract({
+      address: proxy,
+      abi: COLLABORATOR_ABI,
+      functionName: "didOf",
+      args: [address],
+    })
+  );
   answers.set(key, did, did ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
   return did;
 };
@@ -132,12 +149,14 @@ const readAgentOf = async (proxy: Hex, agent: Hex, opts: ReadOptions = {}): Prom
   const key = `agentOf:${proxy}:${agent.toLowerCase()}`;
   const cached = opts.fresh ? undefined : answers.get<CollaboratorAgent>(key);
   if (cached) return cached;
-  const [member, canWrite, active] = await collaboratorClient.readContract({
-    address: proxy,
-    abi: COLLABORATOR_ABI,
-    functionName: "agentOf",
-    args: [agent],
-  });
+  const [member, canWrite, active] = await shared(key, opts.fresh, () =>
+    collaboratorClient.readContract({
+      address: proxy,
+      abi: COLLABORATOR_ABI,
+      functionName: "agentOf",
+      args: [agent],
+    })
+  );
   const read = { member, canWrite, active };
   answers.set(key, read, active ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
   return read;
@@ -167,12 +186,14 @@ export const readCreatorOf = async (
   const key = `creatorOf:${proxy}:${fileId}`;
   const cached = opts.fresh ? undefined : answers.get<{ member: Hex; agent: Hex }>(key);
   if (cached) return cached;
-  const [member, agent] = await collaboratorClient.readContract({
-    address: proxy,
-    abi: COLLABORATOR_ABI,
-    functionName: "creatorOf",
-    args: [fileId],
-  });
+  const [member, agent] = await shared(key, opts.fresh, () =>
+    collaboratorClient.readContract({
+      address: proxy,
+      abi: COLLABORATOR_ABI,
+      functionName: "creatorOf",
+      args: [fileId],
+    })
+  );
   const creator = { member, agent };
   answers.set(key, creator, member !== zeroAddress ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
   return creator;
@@ -187,12 +208,14 @@ export const readCanAdmin = async (
   const key = `admin:${proxy}:${fileId}:${did}`;
   const cached = opts.fresh ? undefined : answers.get<boolean>(key);
   if (cached !== undefined) return cached;
-  const allowed = await collaboratorClient.readContract({
-    address: proxy,
-    abi: COLLABORATOR_ABI,
-    functionName: "canAdmin",
-    args: [fileId, did],
-  });
+  const allowed = await shared(key, opts.fresh, () =>
+    collaboratorClient.readContract({
+      address: proxy,
+      abi: COLLABORATOR_ABI,
+      functionName: "canAdmin",
+      args: [fileId, did],
+    })
+  );
   answers.set(key, allowed, allowed ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
   return allowed;
 };
@@ -201,11 +224,13 @@ const readPortalOwnerAddress = async (portal: Hex, opts: ReadOptions = {}): Prom
   const ownerKey = `owner:${portal.toLowerCase()}`;
   let address = opts.fresh ? undefined : answers.get<Hex>(ownerKey);
   if (!address) {
-    address = await collaboratorClient.readContract({
-      address: portal,
-      abi: PORTAL_OWNER_ABI,
-      functionName: "owner",
-    });
+    address = await shared(ownerKey, opts.fresh, () =>
+      collaboratorClient.readContract({
+        address: portal,
+        abi: PORTAL_OWNER_ABI,
+        functionName: "owner",
+      })
+    );
     answers.set(ownerKey, address, ACTIVE_TTL_SECONDS);
   }
   return address;
@@ -221,12 +246,14 @@ export const readPortalOwner = async (
   const didKey = `ownerDid:${portal.toLowerCase()}:${address.toLowerCase()}`;
   let did = opts.fresh ? undefined : answers.get<string>(didKey);
   if (did === undefined) {
-    did = await collaboratorClient.readContract({
-      address: portal,
-      abi: PORTAL_OWNER_ABI,
-      functionName: "collaboratorKeys",
-      args: [address],
-    });
+    did = await shared(didKey, opts.fresh, () =>
+      collaboratorClient.readContract({
+        address: portal,
+        abi: PORTAL_OWNER_ABI,
+        functionName: "collaboratorKeys",
+        args: [address],
+      })
+    );
     answers.set(didKey, did, did ? ACTIVE_TTL_SECONDS : NEGATIVE_TTL_SECONDS);
   }
   return { address, did };
@@ -275,18 +302,21 @@ export const findOnChainFileId = async (
   const key = `${portal.toLowerCase()}:${onChainName}`;
   const cached = opts.fresh ? undefined : answers.get<bigint | false>(`file:${key}`);
   if (cached !== undefined) return cached === false ? null : cached;
-  const fileId = await collaboratorClient.readContract({
-    address: portal,
-    abi: PUBLISHED_CHECK_ABI,
-    functionName: "appFileIdToFileId",
-    args: [onChainName],
-  });
-  // The lookup returns 0 for a missing name and for the Portal's first file; the file's own name decides.
-  const [appFileId] = await collaboratorClient.readContract({
-    address: portal,
-    abi: PUBLISHED_CHECK_ABI,
-    functionName: "files",
-    args: [fileId],
+  const { fileId, appFileId } = await shared(`file:${key}`, opts.fresh, async () => {
+    const fileId = await collaboratorClient.readContract({
+      address: portal,
+      abi: PUBLISHED_CHECK_ABI,
+      functionName: "appFileIdToFileId",
+      args: [onChainName],
+    });
+    // The lookup returns 0 for a missing name and for the Portal's first file; the file's own name decides.
+    const [appFileId] = await collaboratorClient.readContract({
+      address: portal,
+      abi: PUBLISHED_CHECK_ABI,
+      functionName: "files",
+      args: [fileId],
+    });
+    return { fileId, appFileId };
   });
   if (appFileId !== onChainName) {
     answers.set(`file:${key}`, false, NEGATIVE_TTL_SECONDS);

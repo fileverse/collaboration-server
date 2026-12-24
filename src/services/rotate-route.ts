@@ -5,6 +5,7 @@ import type { SessionManager } from "./session-manager";
 import type { MongoDBStore } from "./mongodb-store";
 import type { RotationCoordinator } from "./rotation-coordinator";
 import { getRoomName } from "./socket-handlers";
+import { sendOwnerCheckFailed } from "./owner-op-routes";
 import { Hex } from "viem";
 import { logger } from "./logger";
 
@@ -50,14 +51,20 @@ export function createRotateSessionHandler(deps: RotateDeps, io: AppServer) {
       return;
     }
 
-    const authorized = await deps.authService.verifyOwnerOp({
-      ddocId: documentId,
-      boundOwnerIdentityDid: (oldSession as any).ownerIdentityDid ?? null,
-      boundOwnerDid: oldSession.ownerDid ?? null,
-      identityToken,
-      ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
-      roomPortal: oldSession.portalAddress,
-    });
+    let authorized: boolean;
+    try {
+      authorized = await deps.authService.verifyOwnerOp({
+        ddocId: documentId,
+        boundOwnerIdentityDid: (oldSession as any).ownerIdentityDid ?? null,
+        boundOwnerDid: oldSession.ownerDid ?? null,
+        identityToken,
+        ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+        roomPortal: oldSession.portalAddress,
+      });
+    } catch (error) {
+      sendOwnerCheckFailed(res, error);
+      return;
+    }
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
       return;

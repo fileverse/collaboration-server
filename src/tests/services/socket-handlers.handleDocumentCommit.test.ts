@@ -3,6 +3,7 @@ import { handleDocumentCommit } from "../../services/socket-handlers";
 import type { AppSocket, DocumentCommitArgs } from "../../types";
 import type { SocketHandlerDeps } from "../../services/socket-handlers.deps";
 import { ErrorCode } from "../../types";
+import { AuthUnavailableError } from "../../services/auth";
 
 function createFakeSocket(
   dataOverrides?: Partial<{
@@ -220,6 +221,31 @@ describe("handleDocumentCommit", () => {
       statusCode: 401,
       error: "Authentication failed",
       errorCode: ErrorCode.AUTH_TOKEN_INVALID,
+    });
+  });
+
+  it("answers the existing 500, not 401, and writes no commit when the owner check's read fails", async () => {
+    const fakeSocket = createFakeSocket();
+    const fakeArgs: DocumentCommitArgs = {
+      documentId: "doc-1",
+      updates: ["u1"],
+      cid: "cid-1",
+      ownerToken: "owner-token",
+      ownerAddress: "0x0000000000000000000000000000000000000001",
+      contractAddress: "0x0000000000000000000000000000000000000002",
+    };
+    const callback = vi.fn();
+    fakeSessionManager.getRuntimeSession.mockResolvedValue({ sessionDid: fakeSocket.data.sessionDid });
+    fakeAuthService.verifyOwnerToken.mockRejectedValue(new AuthUnavailableError("rpc down"));
+
+    await handleDocumentCommit(deps, fakeSocket, fakeArgs, callback);
+
+    expect(fakeMongoDBStore.createCommit).not.toHaveBeenCalled();
+    expect(callback).toHaveBeenCalledWith({
+      status: false,
+      statusCode: 500,
+      error: "Internal server error",
+      errorCode: ErrorCode.INTERNAL_ERROR,
     });
   });
 
