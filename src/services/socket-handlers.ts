@@ -94,6 +94,18 @@ function normalizeAppType(value: unknown): AppType {
   return value === "dsheet" ? "dsheet" : "ddoc";
 }
 
+// /auth picks the document and terminate checks its own owner token; every other event acts on the joined document.
+const ANY_DOCUMENT_EVENTS = new Set(["/auth", "/documents/terminate"]);
+
+/** False when an event names a document other than the one this socket joined. */
+export function namesJoinedDocument(socket: AppSocket, event: string, args: unknown): boolean {
+  if (ANY_DOCUMENT_EVENTS.has(event)) return true;
+  const joined = socket.data.documentId;
+  if (!joined) return true;
+  const named = args !== null && typeof args === "object" ? (args as { documentId?: unknown }).documentId : undefined;
+  return !named || named === joined;
+}
+
 export function registerEventHandlers(io: AppServer): void {
   io.on("connection", (socket: AppSocket) => {
     logger.info(`New Socket.IO connection: ${socket.id}`);
@@ -103,6 +115,22 @@ export function registerEventHandlers(io: AppServer): void {
       server_did: authService.getServerDid(),
       message: "Connected to collaboration server",
       server_time: Date.now(),
+    });
+
+    // Admission ran for the joined document only, so an event naming another one is refused before any handler.
+    socket.use((packet, next) => {
+      const [event, args] = packet;
+      if (namesJoinedDocument(socket, String(event), args)) return next();
+      logger.warn({ socketId: socket.id, event }, "event named a document this socket did not join");
+      const ack = packet[packet.length - 1];
+      if (typeof ack === "function") {
+        ack({
+          status: false,
+          statusCode: 401,
+          error: "Not authenticated for this document",
+          errorCode: ErrorCode.NOT_AUTHENTICATED,
+        });
+      }
     });
 
     // Awareness renews every 15 s on an open tab, so it never counts as activity.
