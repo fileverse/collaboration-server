@@ -1,6 +1,6 @@
 import type { Request, Response } from "express";
 import type { AppServer } from "../types/index";
-import type { AuthService } from "./auth";
+import { AuthUnavailableError, type AuthService } from "./auth";
 import type { SessionManager } from "./session-manager";
 import type { MongoDBStore } from "./mongodb-store";
 import { getRoomName } from "./socket-handlers";
@@ -21,6 +21,17 @@ function validateHexAddress(address: string | undefined, fieldName: string): add
     return false;
   }
   return true;
+}
+
+// A failed read answers 503 so the client tries again; it never counts as "not the owner".
+export function sendOwnerCheckFailed(res: Response, error: unknown): void {
+  if (error instanceof AuthUnavailableError) {
+    logger.warn({ err: error }, "owner-check-read-failed");
+    res.status(503).json({ error: "Could not verify the owner right now, try again" });
+    return;
+  }
+  logger.error({ err: error }, "owner-check-failed");
+  res.status(500).json({ error: "Owner check failed" });
 }
 
 export interface OwnerOpDeps {
@@ -62,14 +73,20 @@ export function createCollabJoinEnabledHandler(deps: OwnerOpDeps, io: AppServer)
       return;
     }
 
-    const authorized = await deps.authService.verifyOwnerOp({
-      ddocId: documentId,
-      boundOwnerIdentityDid: (session as any).ownerIdentityDid ?? null,
-      boundOwnerDid: session.ownerDid ?? null,
-      identityToken,
-      ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
-      roomPortal: session.portalAddress,
-    });
+    let authorized: boolean;
+    try {
+      authorized = await deps.authService.verifyOwnerOp({
+        ddocId: documentId,
+        boundOwnerIdentityDid: (session as any).ownerIdentityDid ?? null,
+        boundOwnerDid: session.ownerDid ?? null,
+        identityToken,
+        ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+        roomPortal: session.portalAddress,
+      });
+    } catch (error) {
+      sendOwnerCheckFailed(res, error);
+      return;
+    }
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
       return;
@@ -117,14 +134,20 @@ export function createWorkspaceEditTierHandler(deps: OwnerOpDeps, io: AppServer)
       return;
     }
 
-    const authorized = await deps.authService.verifyOwnerOp({
-      ddocId: documentId,
-      boundOwnerIdentityDid: (session as any).ownerIdentityDid ?? null,
-      boundOwnerDid: session.ownerDid ?? null,
-      identityToken,
-      ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
-      roomPortal: session.portalAddress,
-    });
+    let authorized: boolean;
+    try {
+      authorized = await deps.authService.verifyOwnerOp({
+        ddocId: documentId,
+        boundOwnerIdentityDid: (session as any).ownerIdentityDid ?? null,
+        boundOwnerDid: session.ownerDid ?? null,
+        identityToken,
+        ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+        roomPortal: session.portalAddress,
+      });
+    } catch (error) {
+      sendOwnerCheckFailed(res, error);
+      return;
+    }
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
       return;
@@ -174,14 +197,20 @@ export function createEvictEditActorsHandler(
       return;
     }
 
-    const authorized = await deps.authService.verifyOwnerOp({
-      ddocId: documentId,
-      boundOwnerIdentityDid: (session as any).ownerIdentityDid ?? null,
-      boundOwnerDid: session.ownerDid ?? null,
-      identityToken,
-      ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
-      roomPortal: session.portalAddress,
-    });
+    let authorized: boolean;
+    try {
+      authorized = await deps.authService.verifyOwnerOp({
+        ddocId: documentId,
+        boundOwnerIdentityDid: (session as any).ownerIdentityDid ?? null,
+        boundOwnerDid: session.ownerDid ?? null,
+        identityToken,
+        ownerToken, ownerAddress: ownerAddress as Hex, portalAddress: portalAddress as Hex,
+        roomPortal: session.portalAddress,
+      });
+    } catch (error) {
+      sendOwnerCheckFailed(res, error);
+      return;
+    }
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
       return;
@@ -276,13 +305,19 @@ export function createDeleteDocumentHandler(deps: {
       return;
     }
 
-    const authorized = await deps.authService.verifyOwnerOp({
-      ddocId: documentId,
-      boundOwnerIdentityDid: session.ownerIdentityDid ?? null,
-      boundOwnerDid: session.ownerDid ?? null,
-      identityToken, ownerToken, ownerAddress, portalAddress,
-      roomPortal: session.portalAddress,
-    });
+    let authorized: boolean;
+    try {
+      authorized = await deps.authService.verifyOwnerOp({
+        ddocId: documentId,
+        boundOwnerIdentityDid: session.ownerIdentityDid ?? null,
+        boundOwnerDid: session.ownerDid ?? null,
+        identityToken, ownerToken, ownerAddress, portalAddress,
+        roomPortal: session.portalAddress,
+      });
+    } catch (error) {
+      sendOwnerCheckFailed(res, error);
+      return;
+    }
     if (!authorized) {
       res.status(403).json({ error: "Not the document owner" });
       return;
@@ -334,15 +369,21 @@ export function createRotationRecordHandler(deps: {
         res.status(404).json({ error: "Session was not rotated" });
         return;
       }
-      const authorized = await deps.authService.verifyOwnerOp({
-        ddocId: documentId,
-        boundOwnerIdentityDid: rotation.ownerIdentityDid,
-        boundOwnerDid: rotation.ownerDid,
-        identityToken,
-        ownerToken,
-        ownerAddress,
-        roomPortal: rotation.portalAddress,
-      });
+      let authorized: boolean;
+      try {
+        authorized = await deps.authService.verifyOwnerOp({
+          ddocId: documentId,
+          boundOwnerIdentityDid: rotation.ownerIdentityDid,
+          boundOwnerDid: rotation.ownerDid,
+          identityToken,
+          ownerToken,
+          ownerAddress,
+          roomPortal: rotation.portalAddress,
+        });
+      } catch (error) {
+        sendOwnerCheckFailed(res, error);
+        return;
+      }
       if (!authorized) {
         res.status(403).json({ error: "Not the document owner" });
         return;
@@ -453,18 +494,24 @@ export function createEvictWorkspaceMemberHandler(
         : await getPortalOwnerAddress(portalAddress);
     } catch (error) {
       logger.warn({ err: error, portalAddress }, "Portal owner lookup failed");
-      res.status(500).json({ error: "Portal lookup failed" });
+      res.status(503).json({ error: "Portal lookup failed" });
       return;
     }
     if (!portalOwner || portalOwner.toLowerCase() !== String(ownerAddress).toLowerCase()) {
       res.status(403).json({ error: "Not the portal owner" });
       return;
     }
-    const ownerDid = await deps.authService.verifyOwnerToken(
-      ownerToken,
-      portalAddress,
-      ownerAddress as Hex
-    );
+    let ownerDid: string | null;
+    try {
+      ownerDid = await deps.authService.verifyOwnerToken(
+        ownerToken,
+        portalAddress,
+        ownerAddress as Hex
+      );
+    } catch (error) {
+      sendOwnerCheckFailed(res, error);
+      return;
+    }
     if (!ownerDid) {
       res.status(403).json({ error: "Owner token verification failed" });
       return;
@@ -550,14 +597,20 @@ export function createMoveRecordHandler(deps: {
         : await getPortalOwnerAddress(portalAddress, { fresh: true });
     } catch (error) {
       logger.warn({ err: error, portalAddress }, "Portal owner lookup failed");
-      res.status(500).json({ error: "Portal lookup failed" });
+      res.status(503).json({ error: "Portal lookup failed" });
       return;
     }
     if (!portalOwner || portalOwner.toLowerCase() !== String(ownerAddress).toLowerCase()) {
       res.status(403).json({ error: "Not the portal owner" });
       return;
     }
-    const ownerDid = await deps.authService.verifyOwnerToken(ownerToken, portalAddress, ownerAddress as Hex);
+    let ownerDid: string | null;
+    try {
+      ownerDid = await deps.authService.verifyOwnerToken(ownerToken, portalAddress, ownerAddress as Hex);
+    } catch (error) {
+      sendOwnerCheckFailed(res, error);
+      return;
+    }
     if (!ownerDid) {
       res.status(403).json({ error: "Owner token verification failed" });
       return;

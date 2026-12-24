@@ -17,6 +17,7 @@ import {
   createShareContextHandler,
 } from "../../services/owner-op-routes";
 import { AppServer, AppSocket, AuthArgs, ErrorCode } from "../../types";
+import { AuthUnavailableError } from "../../services/auth";
 import type { SocketHandlerDeps } from "../../services/socket-handlers.deps";
 
 function res() {
@@ -298,6 +299,23 @@ describe("POST /documents/:id/rotation", () => {
       identityToken: "it",
     });
     expect(r.status).toHaveBeenCalledWith(403);
+    expect(r.json).not.toHaveBeenCalledWith(
+      expect.objectContaining({ payload: expect.anything() })
+    );
+  });
+
+  it("503s, never 403 or 500, and shows no payload when the owner check's read fails", async () => {
+    const deps = mk(record, true);
+    deps.authService.verifyOwnerOp.mockRejectedValue(new AuthUnavailableError("rpc down"));
+    const r = res();
+    await createRotationRecordHandler(deps as any)(
+      {
+        params: { documentId: "doc-1" },
+        body: { sessionDid: "s-old", identityToken: "it" },
+      } as any,
+      r
+    );
+    expect(r.status).toHaveBeenCalledWith(503);
     expect(r.json).not.toHaveBeenCalledWith(
       expect.objectContaining({ payload: expect.anything() })
     );

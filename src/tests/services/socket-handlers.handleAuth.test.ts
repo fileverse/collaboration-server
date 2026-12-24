@@ -10,6 +10,7 @@ import { handleAuth, getRoomName } from "../../services/socket-handlers";
 import { AppServer, AppSocket, AuthArgs, ErrorCode } from "../../types";
 import type { SocketHandlerDeps } from "../../services/socket-handlers.deps";
 import { config } from "../../config";
+import { AuthUnavailableError } from "../../services/auth";
 
 function createFakeIO(options?: {
   broadcastOperator?: { emit: ReturnType<typeof vi.fn> };
@@ -1292,6 +1293,34 @@ describe("handleAuth", () => {
         wireFormat: "ecies",
       },
     });
+  });
+
+  it("joins an existing session as editor, never owner, when the owner token check's read fails", async () => {
+    const fakeIO = createFakeIO();
+    const fakeSocket = createFakeSocket({ emit: vi.fn() });
+    const fakeArgs: AuthArgs = {
+      documentId: "doc-1",
+      sessionDid: "session-1",
+      collaborationToken: "collab-token",
+      ownerToken: "owner-token",
+      ownerAddress: "0x0000000000000000000000000000000000000001",
+      contractAddress: "0x0000000000000000000000000000000000000002",
+      roomInfo: "new-room-info",
+    };
+    const callback = vi.fn();
+    fakeSessionManager.getSession.mockResolvedValue({ sessionDid: "session-1", ownerDid: "owner-did", roomInfo: "r" });
+    fakeSessionManager.getCollabJoinEnabled.mockResolvedValue(true);
+    fakeAuthService.verifyCollaborationToken.mockResolvedValue("user-did");
+    fakeAuthService.verifyOwnerToken.mockRejectedValue(new AuthUnavailableError("rpc down"));
+
+    await handleAuth(deps, fakeIO, fakeSocket, fakeArgs, callback);
+
+    expect(fakeSocket.data.role).toBe("editor");
+    expect(fakeSessionManager.updateRoomInfo).not.toHaveBeenCalled();
+    expect(fakeSessionManager.updateSessionOwnerDid).not.toHaveBeenCalled();
+    expect(callback).toHaveBeenCalledWith(
+      expect.objectContaining({ status: true, data: expect.objectContaining({ role: "editor" }) })
+    );
   });
 
   it("returns 500 when an unexpected error occurs in auth handler", async () => {

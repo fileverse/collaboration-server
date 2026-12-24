@@ -81,8 +81,8 @@ function sessionRotatedResponse(): AckResponse<AuthResponseData> {
   };
 }
 
-// Awareness-path re-check throttle; matches the edit-bound TTL so a revoked-but-idle
-// actor is caught within one cache window without adding gate traffic.
+// Throttle for the awareness-path re-check and each socket's background chain check; a
+// revoked actor is caught within one cache window without adding gate or chain traffic.
 const ADMIT_RECHECK_INTERVAL_MS = 10_000;
 
 /**
@@ -679,7 +679,13 @@ export async function handleAuth(
               });
           }
         } else if (modeKnown) {
-          ownerDid = await authService.verifyOwnerToken(args.ownerToken, args.contractAddress, args.ownerAddress);
+          // A failed read counts the owner token for nothing, as a failed room lookup does.
+          ownerDid = await authService
+            .verifyOwnerToken(args.ownerToken, args.contractAddress, args.ownerAddress)
+            .catch((err) => {
+              logger.warn({ err, documentId }, "owner-token-verify-failed");
+              return null;
+            });
           if (ownerDid && !knownCollaboratorProxy(args.contractAddress)) legacyOwnerToken = true;
         }
       }
@@ -1112,19 +1118,49 @@ function needsAdmitRecheck(socket: AppSocket): boolean {
   );
 }
 
+// What the chain says now about a Collaborator caller: null when no chain check applies. A failed read throws.
+async function chainAdmitted(socket: AppSocket): Promise<boolean | null> {
+  const { workspace, role, rail } = socket.data;
+  if (!workspace) return null;
+  if (role === "owner") return isRoomOwner(workspace, { did: workspace.did, address: workspace.address });
+  if (rail === "workspace") {
+    return activeWithDid(await readCollaboratorAccount(workspace.proxy, workspace.address), workspace.did);
+  }
+  if (rail === "creator-agent") return isCreatorAgent(workspace, workspace.did, workspace.address);
+  return null;
+}
+
+// Chain answers never hold up an op: a confirmed "no" revokes and drops the socket, a failed read changes nothing.
+function recheckChainInBackground(socket: AppSocket): void {
+  const now = Date.now();
+  if (socket.data.chainRecheckInFlight || now - (socket.data.lastChainRecheckAt ?? 0) < ADMIT_RECHECK_INTERVAL_MS) return;
+  socket.data.chainRecheckInFlight = true;
+  socket.data.lastChainRecheckAt = now;
+  void chainAdmitted(socket)
+    .then((admitted) => {
+      if (admitted !== false) return;
+      socket.data.chainRevoked = true;
+      socket.disconnect(true);
+    })
+    .catch((err) => logger.warn({ err, documentId: socket.data.documentId }, "collaborator-chain-recheck-failed"))
+    .finally(() => {
+      socket.data.chainRecheckInFlight = false;
+    });
+}
+
 // Live per-actor edit-admission re-check against the ADMITTED context stamped at JOIN. For the
 // gp-actor rail this is per-handle: a socket is kicked iff ITS OWN handle was evicted at an epoch
 // above the one it joined under. The doc-wide minEditEpoch floor is consulted ONLY at JOIN
 // (resolveEditAdmission) — never here, so bumping it (evict/rotation) can never kick a surviving
 // co-editor. This is the offline dual of the old per-handle edit-bound poll. No gate poll.
+// Collaborator callers are rechecked on chain in the background, never while the op waits.
 export async function isStillAdmitted(socket: AppSocket, deps: SocketHandlerDeps): Promise<boolean> {
   const { rail, railKind, documentId, sessionDid, editEpoch, actorHandle, workspace } = socket.data;
   if (!documentId || !sessionDid) return false;
+  if (socket.data.chainRevoked) return false;
   if (workspace && socket.data.role === "owner") {
-    return isRoomOwner(workspace, { did: workspace.did, address: workspace.address }).catch((err) => {
-      logger.warn({ err, documentId }, "collaborator-owner-recheck-failed");
-      return false;
-    });
+    recheckChainInBackground(socket);
+    return true;
   }
   if (railKind === "gp-actor") {
     if (editEpoch === undefined || !actorHandle) return false;
@@ -1136,20 +1172,13 @@ export async function isStillAdmitted(socket: AppSocket, deps: SocketHandlerDeps
   }
   if (rail === "workspace") {
     if ((await deps.sessionManager.getWorkspaceEditEnabled(documentId, sessionDid)) !== true) return false;
-    if (!workspace) return true;
-    return readCollaboratorAccount(workspace.proxy, workspace.address)
-      .then((account) => activeWithDid(account, workspace.did))
-      .catch((err) => {
-        logger.warn({ err, documentId }, "collaborator-did-recheck-failed");
-        return false;
-      });
+    if (workspace) recheckChainInBackground(socket);
+    return true;
   }
   if (rail === "creator-agent") {
     if (!workspace) return false;
-    return isCreatorAgent(workspace, workspace.did, workspace.address).catch((err) => {
-      logger.warn({ err, documentId }, "collaborator-creator-agent-recheck-failed");
-      return false;
-    });
+    recheckChainInBackground(socket);
+    return true;
   }
   return (await deps.sessionManager.getCollabJoinEnabled(documentId, sessionDid)) === true;
 }

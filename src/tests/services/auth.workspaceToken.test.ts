@@ -17,7 +17,7 @@ vi.mock("../../utils/collaborator", () => ({
   readPortalOwner: vi.fn(),
 }));
 
-import { AuthService } from "../../services/auth";
+import { AuthService, AuthUnavailableError } from "../../services/auth";
 import { getIdentitySigningDid, getOwnerDid, refreshOwnerDid } from "../../utils/contract";
 import {
   collaboratorModeOn,
@@ -131,15 +131,21 @@ describe("verifyWorkspaceToken", () => {
     await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, ADMIN_SA)).resolves.toBeNull();
   });
 
-  it("denies when the Portal owner can't be read", async () => {
+  it("answers unavailable, never allowed, when the Portal owner can't be read", async () => {
     asMock(readCollaboratorAccount).mockResolvedValue(NO_ACCOUNT);
     asMock(readPortalOwner).mockRejectedValue(new Error("rpc down"));
-    await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, ADMIN_SA)).rejects.toThrow("rpc down");
+    await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, ADMIN_SA)).rejects.toBeInstanceOf(AuthUnavailableError);
     asMock(getCollaboratorProxy).mockResolvedValue(PROXY);
-    await expect(auth.verifyOwnerToken("tok", PORTAL, ADMIN_SA)).resolves.toBeNull();
+    await expect(auth.verifyOwnerToken("tok", PORTAL, ADMIN_SA)).rejects.toBeInstanceOf(AuthUnavailableError);
     const room = { proxy: PROXY, portal: PORTAL, onChainName: "doc-1", creatorDid: DID };
-    await expect(auth.verifyRoomOwnerToken(room, "tok", ADMIN_SA.toLowerCase())).resolves.toBe(false);
+    await expect(auth.verifyRoomOwnerToken(room, "tok", ADMIN_SA.toLowerCase())).rejects.toBeInstanceOf(AuthUnavailableError);
     expect(isRoomOwner).not.toHaveBeenCalled();
+  });
+
+  it("answers unavailable, never allowed, when the caller's account can't be read", async () => {
+    asMock(readCollaboratorAccount).mockRejectedValue(new Error("rpc down"));
+    await expect(auth.verifyWorkspaceToken("tok", PORTAL, PROXY, MEMBER)).rejects.toBeInstanceOf(AuthUnavailableError);
+    expect(readPortalOwner).not.toHaveBeenCalled();
   });
 });
 
@@ -153,10 +159,10 @@ describe("verifyOwnerToken on a Collaborator Portal", () => {
     expect(readCollaboratorAccount).toHaveBeenCalledWith(PROXY, MEMBER, { fresh: true });
   });
 
-  it("denies when the caller's account can't be read, without falling back to collaboratorKeys", async () => {
+  it("answers unavailable when the caller's account can't be read, without falling back to collaboratorKeys", async () => {
     asMock(getCollaboratorProxy).mockResolvedValue(PROXY);
     asMock(readCollaboratorAccount).mockRejectedValue(new Error("rpc down"));
-    await expect(auth.verifyOwnerToken("tok", PORTAL, MEMBER)).resolves.toBeNull();
+    await expect(auth.verifyOwnerToken("tok", PORTAL, MEMBER)).rejects.toBeInstanceOf(AuthUnavailableError);
     expect(getOwnerDid).not.toHaveBeenCalled();
     expect(refreshOwnerDid).not.toHaveBeenCalled();
   });
@@ -168,10 +174,11 @@ describe("verifyOwnerToken on a Collaborator Portal", () => {
     expect(readCollaboratorAccount).not.toHaveBeenCalled();
   });
 
-  it("denies when proxyOf can't be read", async () => {
+  it("answers unavailable, never allowed, when proxyOf can't be read", async () => {
     asMock(getCollaboratorProxy).mockRejectedValue(new Error("rpc down"));
-    await expect(auth.verifyOwnerToken("tok", PORTAL, MEMBER)).resolves.toBeNull();
+    await expect(auth.verifyOwnerToken("tok", PORTAL, MEMBER)).rejects.toBeInstanceOf(AuthUnavailableError);
     expect(getOwnerDid).not.toHaveBeenCalled();
+    expect(markNoProxyAuthenticated).not.toHaveBeenCalled();
   });
 });
 
@@ -186,6 +193,13 @@ describe("verifyOwnerToken on a Portal without a proxy", () => {
     expect(readCollaboratorAccount).not.toHaveBeenCalled();
     expect(readPortalOwner).not.toHaveBeenCalled();
     expect(markNoProxyAuthenticated).toHaveBeenCalledWith(PORTAL);
+  });
+
+  it("keeps a token that throws in verification a refusal, not unavailable", async () => {
+    asMock(getCollaboratorProxy).mockResolvedValue(null);
+    asMock(getOwnerDid).mockResolvedValue("did:key:zShared");
+    asMock(ucans.verify).mockRejectedValue(new TypeError("malformed token"));
+    await expect(auth.verifyOwnerToken("tok", PORTAL, MEMBER)).resolves.toBeNull();
   });
 
   it("still denies a wrong token the way it does today", async () => {
@@ -306,9 +320,17 @@ describe("verifyOwnerOp in a Collaborator room", () => {
     await expect(auth.verifyOwnerOp({ ...op, ownerToken: "tok", ownerAddress: MEMBER })).resolves.toBe(false);
   });
 
-  it("refuses when the room can't be looked up", async () => {
+  it("answers unavailable, never allowed, when the room can't be looked up", async () => {
     asMock(getCollaboratorRoom).mockRejectedValue(new Error("rpc down"));
-    await expect(auth.verifyOwnerOp({ ...op, ownerToken: "tok", ownerAddress: MEMBER })).resolves.toBe(false);
+    await expect(auth.verifyOwnerOp({ ...op, ownerToken: "tok", ownerAddress: MEMBER })).rejects.toBeInstanceOf(AuthUnavailableError);
+    expect(readCollaboratorAccount).not.toHaveBeenCalled();
+  });
+
+  it("answers unavailable, never allowed, when the room owner read fails", async () => {
+    asMock(getCollaboratorRoom).mockResolvedValue(room);
+    asMock(readCollaboratorAccount).mockResolvedValue(MEMBER_ACCOUNT);
+    asMock(isRoomOwner).mockRejectedValue(new Error("rpc down"));
+    await expect(auth.verifyOwnerOp({ ...op, ownerToken: "tok", ownerAddress: MEMBER })).rejects.toBeInstanceOf(AuthUnavailableError);
   });
 });
 

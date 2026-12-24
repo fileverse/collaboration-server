@@ -5,6 +5,7 @@ import { createShareContextHandler } from "../../services/owner-op-routes";
 import { getRoomName } from "../../services/socket-handlers";
 import { getPortalOwnerAddress, bustOwnerDidCacheForPortal } from "../../utils/contract";
 import { collaboratorModeOn, getCollaboratorProxy, readPortalOwner } from "../../utils/collaborator";
+import { AuthUnavailableError } from "../../services/auth";
 
 vi.mock("../../utils/contract", () => ({
   getPortalOwnerAddress: vi.fn(),
@@ -49,6 +50,29 @@ describe("POST collab-join-enabled", () => {
       { params: { documentId: "doc-1" }, body: { sessionDid: "s", enabled: true } } as any, r
     );
     expect(r.status).toHaveBeenCalledWith(403);
+    expect(deps.sessionManager.setCollabJoinEnabled).not.toHaveBeenCalled();
+  });
+
+  it("503s, never 403 and never applies the flag, when the owner check's read fails", async () => {
+    deps.sessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", ownerIdentityDid: "oid" });
+    deps.authService.verifyOwnerOp.mockRejectedValue(new AuthUnavailableError("rpc down"));
+    const r = res();
+    await createCollabJoinEnabledHandler(deps, io)(
+      { params: { documentId: "doc-1" }, body: { sessionDid: "s", enabled: false } } as any, r
+    );
+    expect(r.status).toHaveBeenCalledWith(503);
+    expect(deps.sessionManager.setCollabJoinEnabled).not.toHaveBeenCalled();
+    expect(io.in).not.toHaveBeenCalled();
+  });
+
+  it("500s, never 200, on an unexpected owner check error", async () => {
+    deps.sessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", ownerIdentityDid: "oid" });
+    deps.authService.verifyOwnerOp.mockRejectedValue(new Error("boom"));
+    const r = res();
+    await createCollabJoinEnabledHandler(deps, io)(
+      { params: { documentId: "doc-1" }, body: { sessionDid: "s", enabled: true } } as any, r
+    );
+    expect(r.status).toHaveBeenCalledWith(500);
     expect(deps.sessionManager.setCollabJoinEnabled).not.toHaveBeenCalled();
   });
 
@@ -284,6 +308,15 @@ describe("DELETE /documents/:id", () => {
     expect(r.status).toHaveBeenCalledWith(200);
   });
 
+  it("503s and does not tombstone when the owner check's read fails", async () => {
+    deps.sessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", ownerIdentityDid: "oid" });
+    deps.authService.verifyOwnerOp.mockRejectedValue(new AuthUnavailableError("rpc down"));
+    const r = res();
+    await createDeleteDocumentHandler(deps)({ params: { documentId: "d" }, body: { sessionDid: "s" } } as any, r);
+    expect(r.status).toHaveBeenCalledWith(503);
+    expect(deps.mongodbStore.tombstoneDocument).not.toHaveBeenCalled();
+  });
+
   it("403s when there IS an owner-of-record but verifyOwnerOp rejects (no crypto proof)", async () => {
     deps.sessionManager.getSession.mockResolvedValue({ sessionDid: "s", ownerDid: "od", ownerIdentityDid: "oid" });
     deps.authService.verifyOwnerOp.mockResolvedValue(false);
@@ -427,21 +460,31 @@ describe("createEvictWorkspaceMemberHandler", () => {
       expect(deps.authService.verifyOwnerToken).not.toHaveBeenCalled();
     });
 
-    it("refuses when the owner read fails", async () => {
+    it("503s, never 403, when the owner read fails", async () => {
       vi.mocked(readPortalOwner).mockRejectedValue(new Error("rpc down"));
       const r = res();
       await evict(r);
-      expect(r.status).toHaveBeenCalledWith(500);
+      expect(r.status).toHaveBeenCalledWith(503);
       expect(deps.authService.verifyOwnerToken).not.toHaveBeenCalled();
+      expect(deps.sessionManager.getNonTerminatedSessionsForPortal).not.toHaveBeenCalled();
+    });
+
+    it("503s and drops no socket when the owner token check's read fails", async () => {
+      vi.mocked(readPortalOwner).mockResolvedValue({ address: ownerAddress, did: "did:key:owner" });
+      deps.authService.verifyOwnerToken.mockRejectedValue(new AuthUnavailableError("rpc down"));
+      const r = res();
+      await evict(r);
+      expect(r.status).toHaveBeenCalledWith(503);
+      expect(bustOwnerDidCacheForPortal).not.toHaveBeenCalled();
       expect(deps.sessionManager.getNonTerminatedSessionsForPortal).not.toHaveBeenCalled();
     });
   });
 
-  it("refuses without reading the owner when the Portal's mode can't be read", async () => {
+  it("503s without reading the owner when the Portal's mode can't be read", async () => {
     vi.mocked(getCollaboratorProxy).mockRejectedValue(new Error("rpc down"));
     const r = res();
     await evict(r);
-    expect(r.status).toHaveBeenCalledWith(500);
+    expect(r.status).toHaveBeenCalledWith(503);
     expect(getPortalOwnerAddress).not.toHaveBeenCalled();
     expect(readPortalOwner).not.toHaveBeenCalled();
     expect(deps.authService.verifyOwnerToken).not.toHaveBeenCalled();

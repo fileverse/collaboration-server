@@ -20,6 +20,14 @@ export interface WorkspaceCaller {
   kind: "member" | "agent" | "portalOwner";
 }
 
+/** A chain or store read needed to authenticate failed: the answer is "try again", never "no". */
+export class AuthUnavailableError extends Error {}
+
+const orUnavailable = <T>(read: Promise<T>): Promise<T> =>
+  read.catch((err: unknown) => {
+    throw err instanceof AuthUnavailableError ? err : new AuthUnavailableError("authentication read failed", { cause: err });
+  });
+
 export class AuthService {
   private serverDid: string;
   private gateDid?: string;
@@ -37,10 +45,11 @@ export class AuthService {
     return this.serverDid;
   }
 
+  /** Throws AuthUnavailableError when a Collaborator read failed. */
   async verifyOwnerToken(token: string, contractAddress: Hex, collaboratorAddress: Hex) {
     try {
       // A Collaborator Portal never takes the shared-DID path below, and reads fresh.
-      const proxy = await getCollaboratorProxy(contractAddress);
+      const proxy = await orUnavailable(getCollaboratorProxy(contractAddress));
       if (proxy) {
         const caller = await this.verifyWorkspaceToken(token, contractAddress, proxy, collaboratorAddress, {
           fresh: true,
@@ -64,6 +73,7 @@ export class AuthService {
       markNoProxyAuthenticated(contractAddress);
       return freshDid;
     } catch (error) {
+      if (error instanceof AuthUnavailableError) throw error;
       logger.error({ err: error }, "UCAN verification error");
       return null;
     }
@@ -77,7 +87,7 @@ export class AuthService {
     return typeof value === "string" && value.startsWith("did:");
   }
 
-  /** A live member or active agent whose address records the signing DID, or the Portal owner. Never the shared DID. */
+  /** A live member or active agent whose address records the signing DID, or the Portal owner. Never the shared DID. A failed read throws AuthUnavailableError. */
   async verifyWorkspaceToken(
     token: string,
     portal: Hex,
@@ -89,30 +99,33 @@ export class AuthService {
     const did = this.claimedIssuer(token);
     if (!this.isDid(did)) return null;
     if (!(await this.ucanVerifiesAgainstOwner(token, portal, did))) return null;
-    const account = await readCollaboratorAccount(proxy, address, opts);
+    const account = await orUnavailable(readCollaboratorAccount(proxy, address, opts));
     if (account.did === did) {
       if (account.member) return { did, kind: "member" };
       if (account.agent?.active) return { did, kind: "agent" };
     }
-    // Only the Portal's own owner address counts, read fresh; its key is read only on a match. A failed read throws.
-    const owner = await readPortalOwner(portal, { fresh: true, address });
+    // Only the Portal's own owner address counts, read fresh; its key is read only on a match.
+    const owner = await orUnavailable(readPortalOwner(portal, { fresh: true, address }));
     if (!owner || owner.address.toLowerCase() !== address.toLowerCase() || owner.did !== did) return null;
     return { did, kind: "portalOwner" };
   }
 
-  /** A Collaborator room's owner, read fresh: never an agent, never the shared DID. */
+  /** A Collaborator room's owner, read fresh: never an agent, never the shared DID. A failed read throws AuthUnavailableError. */
   async verifyRoomOwnerToken(room: CollaboratorRoom, ownerToken?: string, ownerAddress?: string): Promise<boolean> {
     if (!ownerToken || !ownerAddress || !isAddress(ownerAddress)) return false;
     try {
       const caller = await this.verifyWorkspaceToken(ownerToken, room.portal, room.proxy, ownerAddress, { fresh: true });
       if (caller === null || caller.kind === "agent") return false;
-      return await isRoomOwner(
-        room,
-        { did: caller.did, address: ownerAddress },
-        { fresh: true, portalOwner: caller.kind === "portalOwner" }
+      return await orUnavailable(
+        isRoomOwner(
+          room,
+          { did: caller.did, address: ownerAddress },
+          { fresh: true, portalOwner: caller.kind === "portalOwner" }
+        )
       );
     } catch (error) {
       logger.warn({ err: error, portal: room.portal, onChainName: room.onChainName }, "Collaborator owner check failed");
+      if (error instanceof AuthUnavailableError) throw error;
       return false;
     }
   }
@@ -258,6 +271,7 @@ export class AuthService {
     }
   }
 
+  /** Throws AuthUnavailableError when a Collaborator read failed. */
   async verifyOwnerOp(params: {
     ddocId: string;
     boundOwnerIdentityDid: string | null;
@@ -282,7 +296,7 @@ export class AuthService {
         room = await getCollaboratorRoom(params.ddocId, params.roomPortal, null, { fresh: true });
       } catch (error) {
         logger.warn({ err: error, documentId: params.ddocId }, "Collaborator room lookup failed");
-        return false;
+        throw new AuthUnavailableError("Collaborator room lookup failed", { cause: error });
       }
       // In a Collaborator room the identity binding is not an owner credential.
       if (room) return this.verifyRoomOwnerToken(room, params.ownerToken, params.ownerAddress);
