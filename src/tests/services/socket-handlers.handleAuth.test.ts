@@ -118,6 +118,25 @@ describe("handleAuth", () => {
     });
   });
 
+  it.each([
+    ["documentId", { documentId: { $in: ["doc-1", "doc-victim"] }, sessionDid: "session-1" }],
+    ["sessionDid", { documentId: "doc-1", sessionDid: { $ne: null } }],
+  ])("refuses a non-string %s before any database read", async (_field, ids) => {
+    const callback = vi.fn();
+    await handleAuth(
+      deps,
+      createFakeIO(),
+      createFakeSocket(),
+      { ...ids, collaborationToken: "collab-token" } as unknown as AuthArgs,
+      callback
+    );
+    expect(callback).toHaveBeenCalledWith(
+      expect.objectContaining({ status: false, statusCode: 400, errorCode: ErrorCode.INVALID_ID })
+    );
+    expect(fakeMongoDBStore.getWireFormat).not.toHaveBeenCalled();
+    expect(fakeSessionManager.getSession).not.toHaveBeenCalled();
+  });
+
   it("returns 400 when documentId is missing", async () => {
     const fakeIO = createFakeIO();
     const fakeSocket = createFakeSocket();

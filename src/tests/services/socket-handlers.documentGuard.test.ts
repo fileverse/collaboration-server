@@ -88,3 +88,24 @@ describe("a socket acts only on the document it joined", () => {
     expect((socket.data as { lastOpAt?: number }).lastOpAt).toBeUndefined();
   });
 });
+
+describe("ids reach no handler unless they are strings", () => {
+  const invalid = expect.objectContaining({ status: false, statusCode: 400, errorCode: ErrorCode.INVALID_ID });
+
+  it.each([
+    ["/auth before joining", "", "/auth", { documentId: { $in: ["doc-a", "doc-b"] }, sessionDid: "s", collaborationToken: "t" }],
+    ["/auth after joining", "doc-a", "/auth", { documentId: "doc-a", sessionDid: { $ne: null }, collaborationToken: "t" }],
+    ["/documents/terminate", "doc-a", "/documents/terminate", { documentId: { $ne: null }, sessionDid: "s" }],
+    ["/documents/update", "doc-a", "/documents/update", { documentId: ["doc-a"], data: "AAAA" }],
+  ])("refuses %s with a non-string id", (_label, joined, event, args) => {
+    const { send } = joinedSocket(joined);
+    const ack = vi.fn();
+    expect(send([event, args, ack])).toBe(false);
+    expect(ack).toHaveBeenCalledWith(invalid);
+  });
+
+  it("lets string ids through", () => {
+    const { send } = joinedSocket("");
+    expect(send(["/auth", { documentId: "doc-a", sessionDid: "s", collaborationToken: "t" }, vi.fn()])).toBe(true);
+  });
+});
