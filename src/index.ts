@@ -1,4 +1,5 @@
 import express from "express";
+import { rejectNonStringIds } from "./utils/request-ids";
 import mongoose from "mongoose";
 import { Server } from "socket.io";
 import cors from "cors";
@@ -86,6 +87,7 @@ class CollaborationServer {
     // Body parsing
     this.app.use(express.json({ limit: "10mb" }));
     this.app.use(express.urlencoded({ extended: true }));
+    this.app.use(rejectNonStringIds);
 
     // Request logging
     this.app.use((req, res, next) => {

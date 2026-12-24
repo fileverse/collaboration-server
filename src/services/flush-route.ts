@@ -14,7 +14,15 @@ export interface FlushDeps {
 export function createFlushHandler(deps: FlushDeps) {
   return async (req: Request, res: Response): Promise<void> => {
     const { documentId, sessionDid, collaborationToken, data, editUcan } = req.body || {};
-    if (!documentId || !sessionDid || !collaborationToken || !data) {
+    if (
+      typeof documentId !== "string" ||
+      typeof sessionDid !== "string" ||
+      typeof collaborationToken !== "string" ||
+      !documentId ||
+      !sessionDid ||
+      !collaborationToken ||
+      !data
+    ) {
       res.status(400).json({ error: "documentId, sessionDid, collaborationToken and data are required" });
       return;
     }

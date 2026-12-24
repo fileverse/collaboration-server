@@ -22,6 +22,17 @@ describe("POST /flush", () => {
     };
   });
 
+  it("400s on a non-string id before checking the token", async () => {
+    const r = res();
+    await createFlushHandler(deps)(
+      { body: { documentId: { $ne: null }, sessionDid: "s", collaborationToken: "t", data: "ct" } } as any,
+      r
+    );
+    expect(r.status).toHaveBeenCalledWith(400);
+    expect(deps.authService.verifyCollaborationToken).not.toHaveBeenCalled();
+    expect(deps.mongodbStore.createUpdate).not.toHaveBeenCalled();
+  });
+
   it("401s on an invalid collaboration token", async () => {
     deps.authService.verifyCollaborationToken.mockResolvedValue(false);
     const r = res();

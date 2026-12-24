@@ -52,6 +52,7 @@ import {
   readDidOf,
   readIsMember,
 } from "../utils/collaborator";
+import { hasNonStringId, NON_STRING_ID_ERROR } from "../utils/request-ids";
 import { closeMigratedSocket, legacyPortalMigrated } from "./legacy-migration";
 
 const defaultDeps: SocketHandlerDeps = {
@@ -106,6 +107,22 @@ export function namesJoinedDocument(socket: AppSocket, event: string, args: unkn
   return !named || named === joined;
 }
 
+/** The ack an event is refused with before any handler runs, or null to let it through. */
+export function eventRefusal(socket: AppSocket, event: string, args: unknown): AckResponse<never> | null {
+  if (hasNonStringId(args)) {
+    return { status: false, statusCode: 400, error: NON_STRING_ID_ERROR, errorCode: ErrorCode.INVALID_ID };
+  }
+  if (!namesJoinedDocument(socket, event, args)) {
+    return {
+      status: false,
+      statusCode: 401,
+      error: "Not authenticated for this document",
+      errorCode: ErrorCode.NOT_AUTHENTICATED,
+    };
+  }
+  return null;
+}
+
 export function registerEventHandlers(io: AppServer): void {
   io.on("connection", (socket: AppSocket) => {
     logger.info(`New Socket.IO connection: ${socket.id}`);
@@ -120,17 +137,11 @@ export function registerEventHandlers(io: AppServer): void {
     // Admission ran for the joined document only, so an event naming another one is refused before any handler.
     socket.use((packet, next) => {
       const [event, args] = packet;
-      if (namesJoinedDocument(socket, String(event), args)) return next();
-      logger.warn({ socketId: socket.id, event: String(event).slice(0, 64) }, "event named a document this socket did not join");
+      const refusal = eventRefusal(socket, String(event), args);
+      if (!refusal) return next();
+      logger.warn({ socketId: socket.id, event: String(event).slice(0, 64), errorCode: refusal.errorCode }, "event refused");
       const ack = packet[packet.length - 1];
-      if (typeof ack === "function") {
-        ack({
-          status: false,
-          statusCode: 401,
-          error: "Not authenticated for this document",
-          errorCode: ErrorCode.NOT_AUTHENTICATED,
-        });
-      }
+      if (typeof ack === "function") ack(refusal);
     });
 
     // Awareness renews every 15 s on an open tab, so it never counts as activity.
@@ -296,6 +307,10 @@ export async function handleAuth(
     const { authService, sessionManager } = deps;
     const { documentId, collaborationToken, sessionDid } = args;
     const claimedAppType = normalizeAppType(args.appType);
+
+    if (hasNonStringId(args) || (collaborationToken != null && typeof collaborationToken !== "string")) {
+      return callback({ status: false, statusCode: 400, error: NON_STRING_ID_ERROR, errorCode: ErrorCode.INVALID_ID });
+    }
 
     if (!collaborationToken) {
       return callback({
