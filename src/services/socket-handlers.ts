@@ -121,7 +121,7 @@ export function registerEventHandlers(io: AppServer): void {
     socket.use((packet, next) => {
       const [event, args] = packet;
       if (namesJoinedDocument(socket, String(event), args)) return next();
-      logger.warn({ socketId: socket.id, event }, "event named a document this socket did not join");
+      logger.warn({ socketId: socket.id, event: String(event).slice(0, 64) }, "event named a document this socket did not join");
       const ack = packet[packet.length - 1];
       if (typeof ack === "function") {
         ack({
