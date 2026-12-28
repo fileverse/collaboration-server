@@ -17,6 +17,9 @@ interface IDocumentMeta extends MongooseDocument {
   tombstoneReason: string | null;
   contractPinned?: boolean; // written under the Portal's Collaborator contract
   ownerAddress?: string; // lowercased creator's member address, written with contractPinned
+  editedHour?: number | null; // start of the bucket of the latest counted edit
+  editPushPending?: boolean;
+  editPushMisses?: number;
 }
 
 const DocumentMetaSchema = new Schema<IDocumentMeta>({
@@ -37,6 +40,9 @@ const DocumentMetaSchema = new Schema<IDocumentMeta>({
   tombstoneReason: { type: String, default: null },
   contractPinned: { type: Boolean },
   ownerAddress: { type: String },
+  editedHour: { type: Number, default: null },
+  editPushPending: { type: Boolean, default: false },
+  editPushMisses: { type: Number, default: 0 },
 });
 
 // Discovery: "all docs bound to this identity / portal owner" for list-my-documents.
@@ -47,6 +53,10 @@ DocumentMetaSchema.index({ ownerDid: 1 }, { background: true });
 // Grace-window sweep: docs eligible for irreversible purge (see docs/architecture/edit-permission.md).
 DocumentMetaSchema.index({ tombstonedAt: 1 }, { background: true });
 DocumentMetaSchema.index({ ddocId: 1, portalAddress: 1 }, { background: true, sparse: true });
+DocumentMetaSchema.index(
+  { editPushPending: 1, isPublished: 1 },
+  { background: true, partialFilterExpression: { editPushPending: true } }
+);
 
 export const DocumentMetaModel = mongoose.model<IDocumentMeta>("DocumentMeta", DocumentMetaSchema);
 export type { IDocumentMeta };

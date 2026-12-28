@@ -1,6 +1,7 @@
 import { agenda } from "./agenda.js";
 import { databaseService } from "../database/index.js";
 import publishReconcileJob from "./jobs/publishReconcileJob.js";
+import editActivityPushJob from "./jobs/editActivityPushJob.js";
 import { logger } from "../services/logger";
 
 async function graceful() {
@@ -16,6 +17,7 @@ async function graceful() {
     await databaseService.connect();
     await agenda.start();
     await publishReconcileJob.setupJob();
+    await editActivityPushJob.setupJob();
     logger.info("publish-reconcile worker started");
   } catch (err) {
     logger.error(err);
