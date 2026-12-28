@@ -1,7 +1,9 @@
-import { DocumentUpdate, DocumentCommit, AppType } from "../types/index";
+import { DocumentUpdate, DocumentCommit, AppType, PendingEditActivity, EditActivityOutcome } from "../types/index";
 import { DocumentUpdateModel, DocumentCommitModel, CounterModel, SessionModel, DocumentMetaModel, DocumentMirrorModel, DocumentEditEpochModel, DocumentWireFormatModel, WorkspaceMoveRecordModel } from "../database/models";
 import { logger, perfLogger } from "./logger";
 import type { WireFormat } from "./wire-format";
+import { config } from "../config/index";
+import { createEditActivityRecorder } from "./edit-activity";
 
 export class SessionTerminatedError extends Error {
   constructor() { super("session terminated"); this.name = "SessionTerminatedError"; }
@@ -41,6 +43,11 @@ export interface MoveRecord {
 }
 
 export class MongoDBStore {
+  private readonly editActivity = createEditActivityRecorder({
+    store: this,
+    bucketMs: config.editActivity.bucketMs,
+  });
+
   // Update management
   async createUpdate(update: DocumentUpdate): Promise<DocumentUpdate> {
     try {
@@ -79,6 +86,9 @@ export class MongoDBStore {
       });
 
       await mongoUpdate.save();
+      if (update.updateType === "yjs_update") {
+        void this.editActivity.record({ documentId: update.documentId, sessionDid: update.sessionDid, seq });
+      }
       return { ...update, seq };
     } catch (error) {
       if (!(error instanceof SessionTerminatedError)) {
@@ -648,6 +658,66 @@ export class MongoDBStore {
         },
       }))
     );
+  }
+
+  async hasEarlierSessionRow(documentId: string, sessionDid: string, seq: number): Promise<boolean> {
+    const row = await DocumentUpdateModel.exists({ documentId, sessionDid, seq: { $lt: seq } });
+    return row !== null;
+  }
+
+  async advanceEditedHour(documentId: string, bucket: number): Promise<boolean> {
+    const result = await DocumentMetaModel.updateOne(
+      { _id: documentId, $or: [{ editedHour: null }, { editedHour: { $lt: bucket } }] },
+      { $set: { editedHour: bucket, editPushPending: true, editPushMisses: 0 } }
+    );
+    return result.matchedCount > 0;
+  }
+
+  async getEditedHour(documentId: string): Promise<number | null | undefined> {
+    const row: any = await DocumentMetaModel.findById(documentId).select("editedHour").lean();
+    if (!row) return undefined;
+    return typeof row.editedHour === "number" ? row.editedHour : null;
+  }
+
+  async listPendingEditActivity(limit: number): Promise<PendingEditActivity[]> {
+    const rows: any[] = await DocumentMetaModel.find({
+      editPushPending: true,
+      isPublished: true,
+      portalAddress: { $ne: null },
+      tombstonedAt: null,
+      editedHour: { $type: "number" },
+      $or: [{ _id: { $not: LINK_ID_RE } }, { ddocId: { $ne: null } }],
+    })
+      .select("portalAddress ddocId editedHour")
+      .sort({ editPushMisses: 1 })
+      .limit(limit)
+      .lean();
+    return rows.map((r) => ({
+      documentId: String(r._id),
+      portalAddress: r.portalAddress,
+      appFileId: r.ddocId ?? String(r._id),
+      editedHour: r.editedHour,
+    }));
+  }
+
+  // Every write matches the bucket that was sent, so a newer bucket stays pending.
+  async settleEditActivity(outcomes: EditActivityOutcome[], maxMisses: number): Promise<void> {
+    const ops = outcomes.flatMap(({ documentId, editedHour, status }): object[] => {
+      const filter = { _id: documentId, editedHour };
+      if (status === "notFound") {
+        return [
+          { updateOne: { filter, update: { $inc: { editPushMisses: 1 } } } },
+          {
+            updateOne: {
+              filter: { ...filter, editPushMisses: { $gte: maxMisses } },
+              update: { $set: { editPushPending: false } },
+            },
+          },
+        ];
+      }
+      return [{ updateOne: { filter, update: { $set: { editPushPending: false, editPushMisses: 0 } } } }];
+    });
+    if (ops.length > 0) await DocumentMetaModel.bulkWrite(ops as any);
   }
 
   /** Open existence probe: lets the client distinguish "created but not yet

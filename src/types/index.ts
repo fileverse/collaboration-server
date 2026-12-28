@@ -491,4 +491,34 @@ export interface ServerConfig {
   wireFormat: {
     target: WireFormat;
   };
+  editActivity: {
+    enabled: boolean;
+    indexerUrl?: string;
+    indexerOrigin?: string;
+    apiKey?: string;
+    bucketMs: number;
+    interval: string;
+    batchSize: number;
+  };
+}
+
+export type EditActivityStatus = "applied" | "notFound" | "invalid";
+
+export interface EditActivityItem {
+  portalAddress: string;
+  appFileId: string;
+  editedAt: number;
+}
+
+export interface PendingEditActivity {
+  documentId: string;
+  portalAddress: string;
+  appFileId: string;
+  editedHour: number;
+}
+
+export interface EditActivityOutcome {
+  documentId: string;
+  editedHour: number;
+  status: EditActivityStatus;
 }

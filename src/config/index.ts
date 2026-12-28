@@ -2,6 +2,11 @@ import { ServerConfig } from "../types/index";
 import dotenv from "dotenv";
 dotenv.config();
 
+const positiveInt = (value: string | undefined, fallback: number): number => {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+};
+
 export const config: ServerConfig = {
   port: parseInt(process.env.PORT || "5001"),
   host: process.env.HOST || "0.0.0.0",
@@ -59,5 +64,14 @@ export const config: ServerConfig = {
   },
   wireFormat: {
     target: process.env.WIRE_FORMAT_TARGET === "xchacha" ? "xchacha" : "ecies",
+  },
+  editActivity: {
+    enabled: process.env.EDIT_ACTIVITY_PUSH_ENABLED === "true",
+    indexerUrl: process.env.INDEXER_URL,
+    indexerOrigin: process.env.INDEXER_ORIGIN,
+    apiKey: process.env.EDIT_ACTIVITY_API_KEY,
+    bucketMs: positiveInt(process.env.EDIT_ACTIVITY_BUCKET_MS, 3_600_000),
+    interval: process.env.EDIT_ACTIVITY_PUSH_INTERVAL || "1 minute",
+    batchSize: positiveInt(process.env.EDIT_ACTIVITY_PUSH_BATCH, 200),
   },
 };
